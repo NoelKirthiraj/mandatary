@@ -311,6 +311,21 @@ def _attenuate(
     return child, Reserved(reserved["max_calls"], reserved["max_spend_cad"], reserved["max_state_changes"])
 
 
+def release_reservation(session: Session, task: TaskRow) -> None:
+    """When a child task ends, shrink its reservation to what it (and its own children) used,
+    returning the rest to its parent (ADR 0005, 0007)."""
+    delegation = session.get(DelegationRow, task.mandate_id)
+    if delegation is None:
+        return
+    used = effective_counters(session, task)
+    if delegation.reserved_calls is not None:
+        delegation.reserved_calls = min(delegation.reserved_calls, used.calls)
+    if delegation.reserved_spend_cents is not None:
+        delegation.reserved_spend_cents = min(delegation.reserved_spend_cents, int(used.spend_cad * 100))
+    if delegation.reserved_state_changes is not None:
+        delegation.reserved_state_changes = min(delegation.reserved_state_changes, used.state_changes)
+
+
 def child_tasks(session: Session, corr_id: str) -> list[TaskRow]:
     return list(session.scalars(select(TaskRow).where(TaskRow.parent_corr_id == corr_id).with_for_update()))
 

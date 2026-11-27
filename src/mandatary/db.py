@@ -26,6 +26,7 @@ from sqlalchemy import (
     DateTime,
     Engine,
     ForeignKey,
+    Identity,
     Integer,
     String,
     UniqueConstraint,
@@ -102,8 +103,10 @@ class TaskRow(Base):
     agent_id: Mapped[str] = mapped_column(ForeignKey("agents.agent_id"))
     token_jti: Mapped[str] = mapped_column(String(64), unique=True)
     jkt: Mapped[str] = mapped_column(String(128))
-    # active, or killed (revoked by a gateway operation; invariant 7)
+    # active; closed (by the agent, when done); or killed (revoked by a gateway operation; invariant 7)
     state: Mapped[str] = mapped_column(String(16))
+    # The agent's summary when it closed the task. Operational only; not part of the evidence.
+    close_summary: Mapped[str | None] = mapped_column(String(2000), nullable=True)
     # Delegation: 0 for a task under a principal's mandate, parent's depth + 1 for a subagent's.
     depth: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     parent_corr_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
@@ -217,12 +220,44 @@ class PolicyVersionRow(Base):
     first_loaded_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
 
+class SealRow(Base):
+    """The gateway-signed seal over a terminal task's chain: its length and last hash (ADR 0007)."""
+
+    __tablename__ = "seals"
+    corr_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    seal: Mapped[str] = mapped_column(String(4000))
+    count: Mapped[int] = mapped_column(Integer)
+    head_hash: Mapped[str] = mapped_column(String(80))
+    reason: Mapped[str] = mapped_column(String(16))
+    sealed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class SigningKeyRow(Base):
+    """Every key the gateway has signed with, public part only, and when it was active."""
+
+    __tablename__ = "signing_keys"
+    kid: Mapped[str] = mapped_column(String(256), primary_key=True)
+    jwk: Mapped[dict[str, Any]] = mapped_column(JSONType)
+    active_from: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    retired_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class ForwardedRow(Base):
+    """Evidence events a SIEM has accepted. Kept apart from the append-only log it describes."""
+
+    __tablename__ = "forwarded_events"
+    event_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    forwarded_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
 class EvidenceRow(Base):
     """Append-only evidence log. ``event`` is a schema-valid evidence_event."""
 
     __tablename__ = "evidence_events"
     __table_args__ = (UniqueConstraint("corr_id", "seq", name="uq_evidence_corr_seq"),)
     event_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    # Global write order, for forwarding. An identity column on Postgres; SQLite orders by rowid.
+    position: Mapped[int | None] = mapped_column(BigInteger, Identity(always=False), nullable=True, index=True)
     corr_id: Mapped[str] = mapped_column(String(36), index=True)
     seq: Mapped[int] = mapped_column(Integer)
     hash: Mapped[str] = mapped_column(String(80))

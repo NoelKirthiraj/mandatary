@@ -34,8 +34,17 @@ from mandatary.client import ApproverClient, GatewayError
 from mandatary.dpop import create_proof
 from mandatary.evidence import verify_chain
 from mandatary.identity.dev import DevIdentityAdapter
-from mandatary.keys import ADMIN_TOKEN_FILE, generate_key, import_key, private_jwk, public_jwk
+from mandatary.keys import (
+    ADMIN_TOKEN_FILE,
+    GATEWAY_KEY_FILE,
+    generate_key,
+    import_key,
+    load_or_create_key,
+    private_jwk,
+    public_jwk,
+)
 from mandatary.registry import config_digest
+from mandatary.sealing import seal_reason, verify_seal
 
 
 def _read_json(path: str) -> Any:
@@ -61,27 +70,36 @@ def _fetch(url: str, token: str) -> Any:
     return response.json()
 
 
+def _bundle_keys(bundle: dict[str, Any]) -> TrustedKeys:
+    keys = bundle.get("keys") or {}
+    return TrustedKeys.from_documents(
+        keys.get("approvers", []), keys.get("evidence_keys", {}), keys.get("principals", [])
+    )
+
+
 def cmd_verify(args: argparse.Namespace) -> int:
     keys: TrustedKeys | None = None
-    if args.file:
+    seal: str | None = None
+    sealed_check = False
+    if args.bundle or not args.file:
+        if args.bundle:
+            bundle = _read_json(args.bundle)
+        else:
+            if not args.corr_id:
+                raise SystemExit("give a corr_id, --bundle or --file")
+            token = _admin_token(args.admin_token, Path(args.key_dir))
+            bundle = _fetch(f"{args.gateway.rstrip('/')}/v1/evidence/{args.corr_id}/export", token)
+        events = bundle["events"]
+        seal, sealed_check = bundle.get("seal"), True
+        if args.keys:
+            keys = TrustedKeys.from_file(Path(args.keys).read_text("utf-8"))
+        elif not args.skip_signatures:
+            keys = _bundle_keys(bundle)
+    elif args.file:
         loaded = _read_json(args.file)
         events = loaded["events"] if isinstance(loaded, dict) else loaded
         if args.keys:
             keys = TrustedKeys.from_file(Path(args.keys).read_text("utf-8"))
-    else:
-        if not args.corr_id:
-            raise SystemExit("give a corr_id or --file")
-        token = _admin_token(args.admin_token, Path(args.key_dir))
-        base = args.gateway.rstrip("/")
-        events = _fetch(f"{base}/v1/evidence/{args.corr_id}", token)["events"]
-        if args.keys:
-            keys = TrustedKeys.from_file(Path(args.keys).read_text("utf-8"))
-        elif not args.skip_signatures:
-            keys = TrustedKeys.from_documents(
-                _fetch(f"{base}/v1/approvers", token)["approvers"],
-                _fetch(f"{base}/.well-known/jwks.json", token),
-                _fetch(f"{base}/v1/principals", token)["principals"],
-            )
     if args.corr_id and events and events[0].get("corr_id") != args.corr_id:
         print(f"FAIL events belong to {events[0].get('corr_id')}, not {args.corr_id}")
         return 1
@@ -93,6 +111,16 @@ def cmd_verify(args: argparse.Namespace) -> int:
         report.problems.append(
             f"{len(signed)} signed events, but no trusted keys to check them: give --keys, or --skip-signatures"
         )
+    seal_note = ""
+    if sealed_check and seal:
+        if keys is None:
+            report.problems.append("the task is sealed, but there are no trusted keys to check the seal")
+        else:
+            seal_problems = verify_seal(events, seal, keys.gateway)
+            report.problems.extend(f"seal: {p}" for p in seal_problems)
+            seal_note = f"; seal verified ({seal_reason(seal)})"
+    elif sealed_check:
+        seal_note = "; not sealed (the task is still running)"
     if args.verbose:
         for event in events:
             decision = event.get("decision")
@@ -112,7 +140,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
             signatures = f"{len(signed)} signatures NOT checked (--skip-signatures)"
         else:
             signatures = f"{len(signed)} signature{'s' if len(signed) != 1 else ''} verified against trusted keys"
-        print(f"OK chain verifies: {report.count} events in correlation {report.corr_id}; {signatures}")
+        print(f"OK chain verifies: {report.count} events in correlation {report.corr_id}; {signatures}{seal_note}")
         return 0
     print(f"FAIL evidence does not verify for correlation {report.corr_id}:")
     for problem in report.problems:
@@ -162,6 +190,21 @@ def cmd_attest(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_rotate_key(args: argparse.Namespace) -> int:
+    """Retire the dev gateway signing key and generate a new one; the gateway records both."""
+    key_dir = Path(args.key_dir)
+    current = key_dir / GATEWAY_KEY_FILE
+    if not current.exists():
+        raise SystemExit(f"no gateway key in {key_dir}")
+    old = import_key(json.loads(current.read_text("utf-8")))
+    retired = key_dir / "retired"
+    retired.mkdir(parents=True, exist_ok=True)
+    current.rename(retired / f"gateway-signing-{old.kid}.jwk")
+    new = load_or_create_key(current)
+    print(json.dumps({"retired": old.kid, "active": new.kid}))
+    return 0
+
+
 def cmd_config_digest(args: argparse.Namespace) -> int:
     print(config_digest(_read_json(args.config)))
     return 0
@@ -202,7 +245,8 @@ def build_parser() -> argparse.ArgumentParser:
     verify.add_argument("--gateway", default=default_gateway)
     verify.add_argument("--admin-token")
     verify.add_argument("--key-dir", default=default_key_dir)
-    verify.add_argument("--file", help="verify an exported events JSON file instead of fetching")
+    verify.add_argument("--bundle", help="verify an export bundle (events, seal and keys) offline")
+    verify.add_argument("--file", help="verify a bare events JSON file (no seal) instead of fetching")
     verify.add_argument(
         "--keys",
         help='trusted keys file {"approvers": [...], "jwks": {...}}; by default fetched from the gateway',
@@ -228,6 +272,9 @@ def build_parser() -> argparse.ArgumentParser:
     svid.add_argument("--key-dir", default=default_key_dir)
     svid.add_argument("--ttl", type=int, default=3600)
     svid.set_defaults(func=cmd_svid)
+    rotate = dev_sub.add_parser("rotate-key", help="retire the dev gateway signing key and generate a new one")
+    rotate.add_argument("--key-dir", default=default_key_dir)
+    rotate.set_defaults(func=cmd_rotate_key)
     attest = dev_sub.add_parser("attest", help="sign a configuration attestation, as a deployment pipeline would")
     attest.add_argument("--key", required=True, help="the attester's private JWK file")
     attest.add_argument("--agent-id", required=True)

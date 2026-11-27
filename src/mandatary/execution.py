@@ -27,6 +27,8 @@ from typing import Any
 
 import httpx2 as httpx
 from joserfc.jwk import ECKey
+from opentelemetry import trace
+from opentelemetry.trace import Tracer
 from sqlalchemy.orm import Session
 
 from mandatary import evidence
@@ -35,6 +37,7 @@ from mandatary.config import Settings
 from mandatary.db import TaskRow, ToolRow
 from mandatary.issuer import mint_tool_token
 from mandatary.policy import Counters, Invocation, parse_amount
+from mandatary.telemetry import TRACER_NAME, task_span
 
 
 def aware(moment: datetime) -> datetime:
@@ -115,6 +118,7 @@ def execute(
     task: TaskRow,
     tool: ToolRow,
     invocation: Invocation,
+    tracer: Tracer | None = None,
 ) -> tuple[str, Any]:
     """Charge, exchange, record, commit, then call the tool and record the result.
 
@@ -135,7 +139,14 @@ def execute(
     evidence.append(session, subject.corr_id, "token_exchanged", subject.agent_id, **subject.common(), action=record)
     session.commit()
 
-    status, payload = call_tool(tool_client, tool, tool_token, invocation.args)
+    with task_span(
+        tracer or trace.get_tracer(TRACER_NAME),
+        "mandatary.tool.call",
+        subject.corr_id,
+        {"mandatary.tool": tool.tool_id, "mandatary.tool.audience": tool.audience},
+    ) as span:
+        status, payload = call_tool(tool_client, tool, tool_token, invocation.args)
+        span.set_attribute("mandatary.tool_status", status)
     # The outcome is recorded as a status and a digest of the response, never the response (ADR 0003).
     evidence.append(
         session,

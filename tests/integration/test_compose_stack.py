@@ -248,3 +248,14 @@ def test_kill_racing_an_approval_never_deadlocks(admin: AdminClient) -> None:
         final = agent.approval_status(approval_id)[1]["status"]
         assert final == ("approved" if decided == 200 else "killed")
         assert verify_chain(admin.evidence(corr_id)).ok
+
+
+def test_a_closed_task_exports_and_verifies_with_its_seal(
+    admin: AdminClient, capsys: pytest.CaptureFixture[str]
+) -> None:
+    agent = start_task(admin, sorted(TOOLS))
+    assert agent.invoke("invoices.lookup", {"invoice_id": "INV-1001"})[0] == 200
+    assert agent.close("done")[0] == 200
+    assert agent.corr_id is not None
+    assert cli_main(["verify", agent.corr_id, "--gateway", URL, "--admin-token", admin.admin_token]) == 0
+    assert "seal verified" in capsys.readouterr().out

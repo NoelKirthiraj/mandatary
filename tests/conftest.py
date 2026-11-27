@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import json
 import uuid
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
@@ -26,6 +27,9 @@ import httpx2 as httpx
 import pytest
 from fastapi.testclient import TestClient
 from joserfc.jwk import ECKey
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from sqlalchemy import Engine
 
 from examples.demo_tools.app import TOOL_ATTRIBUTES, TOOLS
@@ -108,6 +112,28 @@ class FakeClock:
         self.current += timedelta(seconds=seconds)
 
 
+class MockSiem:
+    """A SIEM ingestion endpoint that records what it receives, and can be taken down."""
+
+    url = "https://siem.test/ingest"
+
+    def __init__(self) -> None:
+        self.batches: list[list[dict[str, Any]]] = []
+        self.headers: list[dict[str, str]] = []
+        self.down = False
+
+    def handler(self, request: httpx.Request) -> httpx.Response:
+        if self.down:
+            return httpx.Response(503, json={"error": "unavailable"})
+        self.headers.append(dict(request.headers))
+        self.batches.append([json.loads(line) for line in request.content.decode().splitlines() if line.strip()])
+        return httpx.Response(200, json={"accepted": len(self.batches[-1])})
+
+    @property
+    def received(self) -> list[dict[str, Any]]:
+        return [record for batch in self.batches for record in batch]
+
+
 @dataclass
 class World:
     """A running gateway with the two demo tools registered and one trusted principal."""
@@ -121,6 +147,8 @@ class World:
     ca: DevIdentityAdapter
     issuers: Issuers
     attester_key: ECKey
+    spans: InMemorySpanExporter
+    siem: MockSiem
     clock: FakeClock = field(default_factory=FakeClock)
     tool_requests: list[httpx.Request] = field(default_factory=list)
     before_tool_call: list[Callable[[httpx.Request], None]] = field(default_factory=list)
@@ -197,7 +225,14 @@ def world(tmp_path: Path) -> Iterator[World]:
         entra_audience=GATEWAY_APP,
         okta_issuer=issuers.okta.issuer,
         okta_audience=GATEWAY_APP,
+        siem_url=MockSiem.url,
+        siem_token="siem-test-token",
+        siem_batch_size=50,
     )
+    siem = MockSiem()
+    spans = InMemorySpanExporter()
+    tracer_provider = TracerProvider()
+    tracer_provider.add_span_processor(SimpleSpanProcessor(spans))
     engine = make_engine(settings.database_url)
     holder: dict[str, TestClient] = {}
 
@@ -224,6 +259,8 @@ def world(tmp_path: Path) -> Iterator[World]:
         create_tables=True,
         clock=clock.now,
         identity_http=issuers.client(),
+        tracer_provider=tracer_provider,
+        siem_client=httpx.Client(transport=httpx.MockTransport(siem.handler)),
     )
     gateway = TestClient(app)
     holder["gateway"] = gateway
@@ -245,6 +282,8 @@ def world(tmp_path: Path) -> Iterator[World]:
         ca=DevIdentityAdapter.from_dir(settings.dev_key_dir),
         issuers=issuers,
         attester_key=attester_key,
+        spans=spans,
+        siem=siem,
         clock=clock,
         tool_requests=requests,
         before_tool_call=hooks,

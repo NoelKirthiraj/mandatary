@@ -62,6 +62,11 @@ class Settings(BaseSettings):
     # How often pending approvals past their deadline are resolved to their fallback. 0 disables
     # the background sweep (a deadline is still enforced whenever an approval is read).
     approval_sweep_seconds: float = 5.0
+    # SIEM forwarding: newline-delimited JSON to an HTTP ingestion endpoint. Off when unset.
+    siem_url: str | None = None
+    siem_token: str | None = None
+    siem_batch_size: int = 500
+    siem_interval_seconds: float = 5.0
     # Built console to serve at /console. When unset, console/dist is used if it exists.
     console_dir: Path | None = None
 

@@ -15,9 +15,11 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import secrets
 import threading
+import uuid
 from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -30,6 +32,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from joserfc.jwk import ECKey
+from opentelemetry.trace import Tracer, TracerProvider
 from pydantic import BaseModel, Field
 from sqlalchemy import Engine, select
 from sqlalchemy.exc import IntegrityError
@@ -37,16 +40,18 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from mandatary import __version__, evidence, replay
 from mandatary.approvals import ApprovalSignatureError, signer_kid, verify_assertion
-from mandatary.canonical import utc_now
+from mandatary.canonical import isoformat, utc_now
 from mandatary.config import Settings
 from mandatary.db import (
     AgentRow,
     ApproverRow,
     AttesterRow,
     Base,
+    DelegationRow,
     MandateRow,
     PolicyVersionRow,
     PrincipalKeyRow,
+    SigningKeyRow,
     TaskRow,
     ToolRow,
     make_engine,
@@ -54,7 +59,9 @@ from mandatary.db import (
 )
 from mandatary.delegation import DelegationRefused, delegate, effective_counters
 from mandatary.dpop import DPoPError, verify_proof
-from mandatary.execution import Subject, action_record, build_invocation, execute
+from mandatary.execution import Subject, action_record, aware, build_invocation, execute
+from mandatary.exports import aibom, e23_inventory
+from mandatary.forwarder import forward_once, ordered_events
 from mandatary.identity import IdentityAdapter
 from mandatary.identity.dev import DevIdentityAdapter
 from mandatary.identity.oidc import EntraAdapter, OktaAdapter
@@ -77,7 +84,9 @@ from mandatary.registry import (
     register_tool,
     update_config,
 )
+from mandatary.sealing import stored_seal
 from mandatary.signoff import Signoff, SignoffError
+from mandatary.telemetry import TRACER_NAME, default_provider, record_decision, task_span
 
 logger = logging.getLogger(__name__)
 
@@ -92,6 +101,18 @@ class GatewayState:
     policy: Policy
     tool_client: httpx.Client
     signoff: Signoff
+    tracer: Tracer
+    siem_client: httpx.Client
+
+    def forward_evidence_once(self) -> int:
+        """Send one batch of unforwarded evidence to the SIEM. Returns how many were accepted."""
+        with self.sessions() as session:
+            return forward_once(session, self.settings, self.siem_client)
+
+    def all_events(self) -> list[dict[str, Any]]:
+        """Every evidence event, in write order."""
+        with self.sessions() as session:
+            return [dict(row.event) for row in ordered_events(session)]
 
     def sweep_expired_approvals(self) -> int:
         """Resolve every pending approval past its deadline to its fallback. Returns how many.
@@ -137,6 +158,10 @@ class TaskRequest(BaseModel):
     workload_credential: str
     # A registered attester's signed statement of the configuration the agent runs (ADR 0006).
     config_attestation: str | None = None
+
+
+class CloseRequest(BaseModel):
+    summary: str | None = Field(default=None, max_length=2000)
 
 
 class AttesterRegistration(BaseModel):
@@ -211,6 +236,8 @@ def create_app(
     create_tables: bool | None = None,
     clock: Callable[[], datetime] = utc_now,
     identity_http: httpx.Client | None = None,
+    tracer_provider: TracerProvider | None = None,
+    siem_client: httpx.Client | None = None,
 ) -> FastAPI:
     settings = settings or Settings()
     engine = engine or make_engine(settings.database_url)
@@ -222,6 +249,8 @@ def create_app(
     policy = resolve_pack(settings.policy_pack)
     _record_policy_version(make_sessionmaker(engine), policy)
     signing_key = load_signing_key(settings.signing_key, settings.dev_key_dir)
+    record_signing_key(make_sessionmaker(engine), signing_key)
+    tracer = (tracer_provider or default_provider()).get_tracer(TRACER_NAME)
     tools_http = tool_client or httpx.Client(timeout=settings.tool_timeout_seconds)
     state = GatewayState(
         settings=settings,
@@ -231,7 +260,9 @@ def create_app(
         identity=identities,
         policy=policy,
         tool_client=tools_http,
-        signoff=Signoff(settings, signing_key, policy, tools_http, clock),
+        signoff=Signoff(settings, signing_key, policy, tools_http, clock, tracer),
+        tracer=tracer,
+        siem_client=siem_client or httpx.Client(timeout=10.0),
     )
 
     @asynccontextmanager
@@ -245,9 +276,19 @@ def create_app(
                 except Exception:  # keep sweeping; the next pass retries
                     logger.exception("approval sweep failed")
 
+        def forward_forever() -> None:
+            while not stop.wait(settings.siem_interval_seconds):
+                try:
+                    while state.forward_evidence_once():
+                        pass
+                except Exception:  # keep forwarding; the next pass retries
+                    logger.exception("SIEM forwarding failed")
+
         sweeper = threading.Thread(target=sweep_forever, name="approval-sweeper", daemon=True)
         if settings.approval_sweep_seconds > 0:
             sweeper.start()
+        if settings.siem_url:
+            threading.Thread(target=forward_forever, name="siem-forwarder", daemon=True).start()
         yield
         stop.set()
 
@@ -270,7 +311,13 @@ def create_app(
 
     @app.get("/.well-known/jwks.json")
     def jwks() -> dict[str, Any]:
+        """The active signing key only: what tools and token validators trust."""
         return {"keys": [{**public_jwk(state.signing_key), "alg": "ES256", "use": "sig"}]}
+
+    @app.get("/.well-known/mandatary-evidence-keys.json")
+    def evidence_keys(session: DB) -> dict[str, Any]:
+        """Every key the gateway has signed with, so evidence signed before a rotation verifies."""
+        return {"keys": signing_key_history(session, state.signing_key)}
 
     @app.post("/v1/agents", status_code=201)
     def post_agent(record: dict[str, Any], session: DB, actor: Admin) -> dict[str, Any]:
@@ -378,22 +425,35 @@ def create_app(
     def post_task(body: TaskRequest, session: DB, dpop: Annotated[str | None, Header()] = None) -> dict[str, Any]:
         if not dpop:
             raise _error(401, "dpop-proof-invalid", "DPoP header required")
-        try:
-            issued = issue_task(
-                session,
-                settings,
-                state.identity,
-                state.signing_key,
-                mandate=body.mandate,
-                workload_credential=body.workload_credential,
-                dpop_proof=dpop,
-                config_digest=body.config_digest,
-                request_url=url_for("/v1/tasks"),
-                approval_policies=state.policy.approval_policies.keys(),
-                config_attestation=body.config_attestation,
-            )
-        except IssuanceDenied as exc:
-            raise _error(403, exc.rule, str(exc), exc.corr_id) from exc
+        corr_id = str(uuid.uuid4())
+        parent_mandate = body.mandate.get("parent_mandate_id") if isinstance(body.mandate, dict) else None
+        delegation = session.get(DelegationRow, body.mandate.get("mandate_id")) if parent_mandate else None
+        with task_span(
+            state.tracer,
+            "mandatary.task.issue",
+            corr_id,
+            {"mandatary.agent_id": str(body.mandate.get("agent_id", ""))},
+            delegation.parent_corr_id if delegation else None,
+        ) as span:
+            try:
+                issued = issue_task(
+                    session,
+                    settings,
+                    state.identity,
+                    state.signing_key,
+                    mandate=body.mandate,
+                    workload_credential=body.workload_credential,
+                    dpop_proof=dpop,
+                    config_digest=body.config_digest,
+                    request_url=url_for("/v1/tasks"),
+                    approval_policies=state.policy.approval_policies.keys(),
+                    config_attestation=body.config_attestation,
+                    corr_id=corr_id,
+                )
+            except IssuanceDenied as exc:
+                span.set_attribute("mandatary.decision", "deny")
+                span.set_attribute("mandatary.rules_fired", exc.rule)
+                raise _error(403, exc.rule, str(exc), exc.corr_id) from exc
         return {
             "task_token": issued.task_token,
             "token_type": "DPoP",
@@ -460,6 +520,17 @@ def create_app(
         if agent.config_digest != claims["config_digest"] or agent.record["lifecycle_state"] != "approved":
             raise refuse(403, "agent-config-changed", "agent registration changed since the token was issued")
 
+        with task_span(
+            state.tracer, "mandatary.invoke", subject.corr_id, {"mandatary.tool": body.tool}, task.parent_corr_id
+        ) as span:
+            response = invoke_authorized(session, body, subject, task, agent, mandate_row)
+            record_decision(span, json.loads(bytes(response.body))["decision"])
+            return response
+
+    def invoke_authorized(
+        session: Session, body: InvokeRequest, subject: Subject, task: TaskRow, agent: AgentRow, mandate_row: MandateRow
+    ) -> JSONResponse:
+        """Decide and carry out an authenticated invocation."""
         tool = session.get(ToolRow, body.tool)
         invocation = build_invocation(body.tool, tool, body.args)
         record = action_record(body.tool, body.args)
@@ -501,6 +572,7 @@ def create_app(
             task=task,
             tool=tool,
             invocation=invocation,
+            tracer=state.tracer,
         )
         return JSONResponse(
             status_code=200 if status == "ok" else 502,
@@ -654,6 +726,62 @@ def create_app(
             raise _error(404, "policy-version-unknown", version)
         return {"version": row.version, "name": row.name, "files": dict(row.files)}
 
+    @app.post("/v1/tasks/{corr_id}/close")
+    def post_close(
+        corr_id: str,
+        body: CloseRequest,
+        session: DB,
+        authorization: Annotated[str | None, Header()] = None,
+        dpop: Annotated[str | None, Header()] = None,
+    ) -> dict[str, Any]:
+        """The agent ends its own task; the gateway records it and seals the chain (ADR 0007)."""
+        claims, task, _ = authenticate_agent(
+            session, authorization, dpop, "POST", f"/v1/tasks/{corr_id}/close", active=True
+        )
+        if claims["corr_id"] != corr_id:
+            raise _error(403, "task-token-invalid", "a task token can close only its own task")
+        with task_span(state.tracer, "mandatary.task.close", corr_id, None, task.parent_corr_id):
+            try:
+                return state.signoff.close(session, task, body.summary)
+            except SignoffError as exc:
+                raise _error(exc.status, exc.rule, str(exc), corr_id) from exc
+
+    @app.get("/v1/evidence/{corr_id}/seal")
+    def get_seal(corr_id: str, session: DB, _: Admin) -> dict[str, Any]:
+        token = stored_seal(session, corr_id)
+        if token is None:
+            raise _error(404, "not-sealed", f"{corr_id} has no seal: the task is still running")
+        return {"corr_id": corr_id, "seal": token}
+
+    @app.get("/v1/evidence/{corr_id}/export")
+    def get_export(corr_id: str, session: DB, _: Admin) -> dict[str, Any]:
+        """Everything needed to verify a task offline: events, seal and the trusted keys now."""
+        events = evidence.events_for(session, corr_id)
+        if not events:
+            raise _error(404, "correlation-unknown", corr_id)
+        return {
+            "corr_id": corr_id,
+            "exported_at": isoformat(utc_now()),
+            "events": events,
+            "seal": stored_seal(session, corr_id),
+            "keys": {
+                "approvers": list_approvers(session, "admin")["approvers"],
+                "principals": list_principals(session, "admin")["principals"],
+                "evidence_keys": {"keys": signing_key_history(session, state.signing_key)},
+            },
+        }
+
+    @app.get("/v1/exports/e23-inventory")
+    def get_e23(session: DB, _: Admin) -> dict[str, Any]:
+        return e23_inventory(session, settings, state.policy)
+
+    @app.get("/v1/exports/aibom/{agent_id:path}")
+    def get_aibom(agent_id: str, session: DB, _: Admin) -> dict[str, Any]:
+        document = aibom(session, settings, state.policy, agent_id)
+        if document is None:
+            raise _error(404, "agent-not-registered", agent_id)
+        return document
+
     @app.get("/v1/evidence/{corr_id}")
     def get_evidence(corr_id: str, session: DB, _: Admin) -> dict[str, Any]:
         events = evidence.events_for(session, corr_id)
@@ -696,6 +824,35 @@ def build_identity_adapters(
             settings.okta_issuer, settings.okta_audience, http, settings.workload_token_max_age_seconds
         )
     return adapters
+
+
+def record_signing_key(sessions: sessionmaker[Any], key: ECKey) -> None:
+    """Record the key now signing; retire any other active key. Public parts only."""
+    with sessions() as session:
+        if session.get(SigningKeyRow, key.kid) is None:
+            now = utc_now()
+            for row in session.scalars(select(SigningKeyRow).where(SigningKeyRow.retired_at.is_(None))):
+                row.retired_at = now
+            session.add(SigningKeyRow(kid=str(key.kid), jwk=public_jwk(key), active_from=now, retired_at=None))
+            try:
+                session.commit()
+            except IntegrityError:
+                session.rollback()  # another gateway process recorded it first
+
+
+def signing_key_history(session: Session, active: ECKey) -> list[dict[str, Any]]:
+    rows = session.scalars(select(SigningKeyRow).order_by(SigningKeyRow.active_from))
+    return [
+        {
+            **row.jwk,
+            "alg": "ES256",
+            "use": "sig",
+            "status": "active" if row.kid == active.kid else "retired",
+            "active_from": isoformat(aware(row.active_from)),
+            "retired_at": isoformat(aware(row.retired_at)) if row.retired_at else None,
+        }
+        for row in rows
+    ]
 
 
 def console_dir(settings: Settings) -> Path | None:

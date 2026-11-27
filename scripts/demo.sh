@@ -204,4 +204,14 @@ step "18. Verify both evidence chains independently of the gateway, signatures i
 cli verify "$CORR_ID" --gateway "${MANDATARY_VERIFY_URL:-http://gateway:8080}" --admin-token "$ADMIN_TOKEN" -v
 cli verify "$CHILD_CORR" --gateway "${MANDATARY_VERIFY_URL:-http://gateway:8080}" --admin-token "$ADMIN_TOKEN" -v
 
+step "19. Export the task and verify it offline: events, seal and the keys trusted at export"
+curl -fsS "${GATEWAY}/v1/evidence/${CORR_ID}/export" "${ADMIN[@]}" | cli verify --bundle -
+
+step "20. Export the registry: the E-23 model inventory and the agent's CycloneDX AI bill of materials"
+curl -fsS "${GATEWAY}/v1/exports/e23-inventory" "${ADMIN[@]}" \
+  | jq -c --arg id "$AGENT_ID" '.models[] | select(.model_id == $id) | {model_id, owner, risk_rating, lifecycle_state,
+      decisions: .monitoring.decisions, approvals: .monitoring.approvals, kills: .monitoring.kills}'
+curl -fsS "${GATEWAY}/v1/exports/aibom/$(jq -rn --arg id "$AGENT_ID" '$id|@uri')" "${ADMIN[@]}" \
+  | jq -c '{bomFormat, specVersion, components: [.components[] | {type, name}], services: [.services[].name]}'
+
 printf '\n\033[1mDemo complete.\033[0m corr_id=%s\n' "$CORR_ID"

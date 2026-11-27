@@ -107,6 +107,14 @@ class AgentClient:
         response = self.http.post(url, json={"mandate": child}, headers=self._auth("POST", url))
         return response.status_code, dict(_json(response))
 
+    def close(self, summary: str | None = None) -> tuple[int, dict[str, Any]]:
+        """End this task. The gateway records it and seals the evidence chain."""
+        if self.corr_id is None:
+            raise RuntimeError("start_task first")
+        url = self._url(f"/v1/tasks/{self.corr_id}/close")
+        response = self.http.post(url, json={"summary": summary}, headers=self._auth("POST", url))
+        return response.status_code, dict(_json(response))
+
     def approval_status(self, approval_id: str) -> tuple[int, dict[str, Any]]:
         url = self._url(f"/v1/invoke/{approval_id}")
         response = self.http.get(url, headers=self._auth("GET", url))

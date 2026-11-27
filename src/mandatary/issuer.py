@@ -103,9 +103,10 @@ def issue_task(
     request_url: str,
     approval_policies: Collection[str] = ("approval/default",),
     config_attestation: str | None = None,
+    corr_id: str | None = None,
 ) -> IssuedTask:
     """Verify everything invariant 1 requires, then record and mint a task token."""
-    corr_id = str(uuid.uuid4())
+    corr_id = corr_id or str(uuid.uuid4())
     try:
         return _issue(
             session,

@@ -37,6 +37,7 @@ from typing import Any
 
 import httpx2 as httpx
 from joserfc.jwk import ECKey
+from opentelemetry.trace import Tracer
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -56,10 +57,11 @@ from mandatary.approvals import (
 from mandatary.canonical import isoformat
 from mandatary.config import Settings
 from mandatary.db import AgentRow, ApprovalRow, ApproverRow, MandateRow, PrincipalKeyRow, TaskRow, ToolRow
-from mandatary.delegation import child_tasks, effective_counters, revoke_unused
+from mandatary.delegation import child_tasks, effective_counters, release_reservation, revoke_unused
 from mandatary.execution import Subject, action_record, aware, build_invocation, execute
 from mandatary.keys import import_key
 from mandatary.policy import Decision, Invocation, Policy, decide, effective_tier, parse_amount
+from mandatary.sealing import seal
 
 APPROVAL_CHECKS_VERSION = "approval-checks@m3"
 
@@ -78,6 +80,7 @@ class Signoff:
     policy: Policy
     tool_client: httpx.Client
     clock: Callable[[], datetime]
+    tracer: Tracer | None = None
 
     # Opening
 
@@ -299,6 +302,7 @@ class Signoff:
             task=task,
             tool=tool,
             invocation=invocation,
+            tracer=self.tracer,
         )
         row.resolution = {**(row.resolution or {}), "tool_status": status, "result": result}
         session.commit()
@@ -349,6 +353,8 @@ class Signoff:
         for row in pending:
             self._resolve(session, row, "killed", actor, sig)
         descendants = self._cascade(session, corr_id)
+        release_reservation(session, task)
+        seal(session, corr_id, "killed", self.signing_key, self.clock())
         session.commit()
         return {
             "corr_id": corr_id,
@@ -393,8 +399,37 @@ class Signoff:
                 for row in pending:
                     self._resolve(session, row, "killed", CASCADE_APPROVER, sig)
                 killed += 1
-            killed += self._cascade(session, child.corr_id)
+                deeper = self._cascade(session, child.corr_id)
+                killed += deeper
+                release_reservation(session, child)
+                seal(session, child.corr_id, "killed", self.signing_key, self.clock())
+            else:
+                killed += self._cascade(session, child.corr_id)
         return killed
+
+    # Close
+
+    def close(self, session: Session, task: TaskRow, summary: str | None) -> dict[str, Any]:
+        """The agent ends its own task. The caller holds the task lock (task, then approvals)."""
+        if session.scalar(
+            select(TaskRow.corr_id).where(TaskRow.parent_corr_id == task.corr_id, TaskRow.state == "active")
+        ):
+            raise SignoffError(409, "descendants-active", "close every subagent's task first")
+        if session.scalar(
+            select(ApprovalRow.approval_id).where(ApprovalRow.corr_id == task.corr_id, ApprovalRow.status == "pending")
+        ):
+            raise SignoffError(409, "approvals-pending", "the task has calls awaiting approval")
+        mandate = session.get(MandateRow, task.mandate_id)
+        assert mandate is not None
+        subject = Subject(task.corr_id, task.agent_id, mandate.mandate["principal"]["sub"], task.mandate_id, task.depth)
+        # Evidence first, then the state change, then the seal over the finished chain.
+        evidence.append(session, task.corr_id, "task_closed", task.agent_id, **subject.common())
+        task.state = "closed"
+        task.close_summary = summary
+        release_reservation(session, task)
+        token = seal(session, task.corr_id, "closed", self.signing_key, self.clock())
+        session.commit()
+        return {"corr_id": task.corr_id, "state": "closed", "seal": token}
 
     # Internals
 

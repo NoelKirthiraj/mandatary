@@ -8,7 +8,7 @@ The specification is the working paper in [`docs/whitepaper.md`](docs/whitepaper
 
 ## Status
 
-Milestones 1 to 5 are done: the walking skeleton, policy and limits, human sign-off, exchange and delegation, and identity federation. Nothing here is production-ready. The development stack generates its own keys and trusts a mock identity provider. See [`PLAN.md`](PLAN.md) for the milestones, their acceptance criteria and current status.
+Milestones 1 to 6 are done: the walking skeleton, policy and limits, human sign-off, exchange and delegation, identity federation, and evidence and exports. Nothing here is production-ready. The development stack generates its own keys and trusts a mock identity provider. See [`PLAN.md`](PLAN.md) for the milestones, their acceptance criteria and current status.
 
 | Milestone | What it delivers | Status |
 | --- | --- | --- |
@@ -17,7 +17,7 @@ Milestones 1 to 5 are done: the walking skeleton, policy and limits, human sign-
 | 3 Human sign-off | Approval queue routed by tier, approver console, timeouts with fallback, kill switch, signed approval events | done |
 | 4 Exchange and delegation | Per-tool exchanged tokens checked by tools, DPoP replay cache, attenuating delegation to subagents, revocation of every descendant, OpenAI Agents SDK and Google ADK examples | done |
 | 5 Identity federation | SPIFFE, Entra and Okta workload identity, configuration digest attestation, suspension on configuration change, principal-initiated kill | done |
-| 6 Evidence and exports | Hash-chained log, E-23 inventory export, replay | planned |
+| 6 Evidence and exports | Task close and seals, offline verification bundles, E-23 inventory, CycloneDX AI-BOM, SIEM forwarding, OpenTelemetry, signing-key history | done |
 | 7 Threat scenarios and conformance | OWASP ASI01 to ASI10 suite, conformance report | planned |
 | 8 Public-sector scenario and release | Directive on ADM scenario, v1.0 release | planned |
 
@@ -162,7 +162,17 @@ curl -X POST localhost:8080/v1/delegations -H 'Content-Type: application/json' \
 # -> {"mandate":{...,"parent_mandate_id":"...","signature":{"kid":"<gateway key>",...}},"reserved":{...}}
 ```
 
-**10. Verify the evidence.** `mandatary verify` fetches the task's events and checks every schema, sequence number, link and hash itself. It also checks every approval and revocation signature against trusted keys: the approver's registered key (`GET /v1/approvers`), or the gateway's published key for timeouts and admin kills. Each signature must bind its event's task, approver, decision and argument digest. This catches a forged or relabelled approval even if the whole chain has been rewritten. `--file` verifies an exported JSON file offline, with `--keys` naming a file of trusted keys (`{"approvers": [...], "jwks": {...}}`). Verification fails if signed events are present and no keys are given, unless you pass `--skip-signatures`.
+**10. Close the task.** When the work is done the agent closes its own task. The gateway records `task_closed` and seals the chain; see [Evidence](#evidence).
+
+```sh
+curl -X POST localhost:8080/v1/tasks/$CORR_ID/close -H 'Content-Type: application/json' \
+  -H "Authorization: DPoP $TOKEN" \
+  -H "DPoP: $(mandatary dev dpop --key agent.jwk --url http://localhost:8080/v1/tasks/$CORR_ID/close --token $TOKEN)" \
+  -d '{"summary":"Invoice INV-1001 reconciled"}'
+# -> {"corr_id":"...","state":"closed","seal":"<gateway-signed JWS>"}
+```
+
+**11. Verify the evidence.** `mandatary verify` fetches the task's events and checks every schema, sequence number, link and hash itself. It also checks every approval and revocation signature against trusted keys: the approver's registered key (`GET /v1/approvers`), or the gateway's published key for timeouts and admin kills. Each signature must bind its event's task, approver, decision and argument digest. This catches a forged or relabelled approval even if the whole chain has been rewritten. `--file` verifies an exported JSON file offline, with `--keys` naming a file of trusted keys (`{"approvers": [...], "jwks": {...}}`). Verification fails if signed events are present and no keys are given, unless you pass `--skip-signatures`.
 
 ```sh
 mandatary verify <corr_id> --gateway http://localhost:8080 --admin-token $ADMIN -v
@@ -221,6 +231,15 @@ A subagent gets its authority only from its parent, and never more than its pare
 - **Task tokens** are DPoP-bound (RFC 9449) to the agent's key. Every proof is checked for method, URL, freshness and the token hash, and a proof presented twice is refused (`dpop-proof-replayed`).
 - **Tool tokens** come from an exchange inside the gateway with RFC 8693 semantics. The task token is the subject and the gateway the acting party. The token names one tool audience and one action, is bound to the argument digest, and lives 30 seconds. There is no public exchange endpoint, because every tool call goes through the policy decision point.
 - **Tool-side checks.** A tool checks each token with `mandatary.toolkit.ToolTokenVerifier`. It checks the signature against the gateway's JWKS, fetching it again once when a new key appears. It also checks audience, scope, the 60-second lifetime and the arguments, and refuses a replayed token.
+
+## Evidence
+
+- **Seals.** When a task is closed or killed, the gateway signs a seal over its chain: how many events it holds and the hash of the last ([ADR 0007](docs/adr/0007-seals-exports-forwarding-and-key-history.md)). The hash chain shows an event was altered. The seal shows events were deleted from the end, or the chain was rewritten wholesale. Calls refused after the seal are still recorded after it.
+- **Verification.** `mandatary verify <corr_id>` fetches the task's export from the gateway. `mandatary verify --bundle export.json` checks an export offline. Both check every schema, link and hash, every approval, kill and timeout signature, and the seal. `--keys` substitutes your own trusted keys for those in the bundle.
+- **Exports.** `GET /v1/evidence/{corr_id}/export` returns a task's events, seal and trusted keys. `GET /v1/exports/e23-inventory` is the OSFI E-23 model inventory, with each agent's owner, risk rating, approval, validation, configuration, lineage and operational measures ([schema](schemas/exports/e23_inventory.schema.json)). `GET /v1/exports/aibom/{agent_id}` is a CycloneDX 1.7 AI bill of materials for one agent.
+- **SIEM.** Set `MANDATARY_SIEM_URL` (and `MANDATARY_SIEM_TOKEN`) to forward every evidence event as newline-delimited JSON, at least once and in write order. A SIEM outage delays forwarding, but loses nothing and never blocks a request.
+- **Tracing.** With the standard `OTEL_EXPORTER_OTLP_ENDPOINT` set, the gateway exports OpenTelemetry spans. A task's trace id is its correlation id, so a trace and its evidence chain are found by the same id. Spans never carry argument values or tokens.
+- **Key rotation.** `/.well-known/jwks.json` publishes only the active signing key. `/.well-known/mandatary-evidence-keys.json` publishes every key the gateway has used, with dates, so evidence signed before a rotation still verifies. `mandatary dev rotate-key` rotates the development key.
 
 ## Refusals
 

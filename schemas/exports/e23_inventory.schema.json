@@ -1,0 +1,88 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://mandatary.ca/schemas/exports/e23_inventory.schema.json",
+  "title": "E23ModelInventory",
+  "description": "Export of the agent registry as a model inventory under OSFI Guideline E-23: for each agent, its identification, owner, risk rating, approval, validation (review) status, monitoring status and the lineage of its configuration. OSFI publishes no machine-readable format; this schema is Mandatary's mapping of the guideline's inventory expectations.",
+  "type": "object",
+  "required": ["generated_at", "gateway", "policy_version", "models"],
+  "additionalProperties": false,
+  "properties": {
+    "generated_at": {"type": "string", "format": "date-time"},
+    "gateway": {"type": "string", "format": "uri", "description": "The issuing gateway"},
+    "policy_version": {"type": "string", "description": "The policy version in force when the export was generated"},
+    "models": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["model_id", "name", "owner", "purpose", "risk_rating", "lifecycle_state", "approval", "validation", "configuration", "lineage", "monitoring"],
+        "properties": {
+          "model_id": {"type": "string", "format": "uri", "description": "The agent identifier"},
+          "name": {"type": "string"},
+          "owner": {"type": "string", "description": "Accountable owner"},
+          "purpose": {"type": "string"},
+          "risk_rating": {"type": "string", "description": "In the institution's scheme, e.g. E23:high or DADM:level-3"},
+          "lifecycle_state": {"type": "string", "enum": ["draft", "approved", "suspended", "retired"]},
+          "approval": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["status"],
+            "properties": {
+              "status": {"type": "string", "enum": ["approved", "pending"]},
+              "approved_by": {"type": "string"},
+              "date": {"type": "string", "format": "date"}
+            }
+          },
+          "validation": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["status"],
+            "properties": {
+              "status": {"type": "string", "enum": ["pending", "validated", "failed"]},
+              "validated_by": {"type": "string"},
+              "date": {"type": "string", "format": "date"},
+              "eval_report_ref": {"type": "string"}
+            }
+          },
+          "configuration": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["digest", "model", "tool_manifest", "system_prompt_digest", "routing_policy_version"],
+            "properties": {
+              "digest": {"type": "string", "pattern": "^sha256:[a-f0-9]{64}$"},
+              "model": {"type": "object", "required": ["provider", "id"], "properties": {"provider": {"type": "string"}, "id": {"type": "string"}, "version": {"type": "string"}}},
+              "tool_manifest": {"type": "array", "items": {"type": "string"}},
+              "system_prompt_digest": {"type": "string", "pattern": "^sha256:[a-f0-9]{64}$"},
+              "retrieval_corpus": {"type": "object", "properties": {"id": {"type": "string"}, "version": {"type": "string"}}},
+              "routing_policy_version": {"type": "string"}
+            }
+          },
+          "workload_identity": {"type": "object", "required": ["type", "id"], "properties": {"type": {"type": "string"}, "id": {"type": "string"}}},
+          "lineage": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["config_digest", "changed", "by"],
+              "properties": {"config_digest": {"type": "string"}, "changed": {"type": "string", "format": "date-time"}, "by": {"type": "string"}, "what": {"type": "string"}}
+            }
+          },
+          "monitoring": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["tasks", "decisions", "approvals", "kills", "last_activity"],
+            "description": "Operational measures (whitepaper 9.4), from the evidence log",
+            "properties": {
+              "tasks": {"type": "object", "additionalProperties": false, "required": ["total", "active", "closed", "killed"], "properties": {"total": {"type": "integer"}, "active": {"type": "integer"}, "closed": {"type": "integer"}, "killed": {"type": "integer"}}},
+              "decisions": {"type": "object", "additionalProperties": false, "required": ["allow", "deny", "escalate"], "properties": {"allow": {"type": "integer"}, "deny": {"type": "integer"}, "escalate": {"type": "integer"}}},
+              "deny_rate_by_rule": {"type": "object", "additionalProperties": {"type": "integer"}},
+              "approvals": {"type": "object", "additionalProperties": false, "required": ["approved", "rejected", "timeout", "killed"], "properties": {"approved": {"type": "integer"}, "rejected": {"type": "integer"}, "timeout": {"type": "integer"}, "killed": {"type": "integer"}}},
+              "kills": {"type": "integer"},
+              "max_delegation_depth": {"type": "integer"},
+              "last_activity": {"type": ["string", "null"], "format": "date-time"}
+            }
+          }
+        }
+      }
+    }
+  }
+}
