@@ -26,12 +26,12 @@ import httpx2 as httpx
 import pytest
 from fastapi.testclient import TestClient
 from joserfc.jwk import ECKey
-from mandatary.attestation import sign_attestation
 from sqlalchemy import Engine
 
 from examples.demo_tools.app import TOOL_ATTRIBUTES, TOOLS
 from examples.demo_tools.app import create_app as create_tools_app
 from mandatary import mandate as mandate_mod
+from mandatary.attestation import sign_attestation
 from mandatary.canonical import isoformat, utc_now
 from mandatary.client import AdminClient, AgentClient, ApproverClient
 from mandatary.config import Settings

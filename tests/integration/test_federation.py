@@ -30,9 +30,9 @@ from typing import Any
 
 import httpx2 as httpx
 import pytest
-from mandatary.attestation import sign_attestation
 
 from mandatary import mandate as mandate_mod
+from mandatary.attestation import sign_attestation
 from mandatary.canonical import isoformat, utc_now
 from mandatary.client import AdminClient, AgentClient, GatewayError
 from mandatary.keys import generate_key, import_key, public_jwk
