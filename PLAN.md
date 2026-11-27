@@ -6,7 +6,7 @@ Specification: docs/whitepaper.md. Standing instructions: CLAUDE.md.
 
 | # | Milestone | Status | Notes |
 | --- | --- | --- | --- |
-| 1 | Walking skeleton | not started | |
+| 1 | Walking skeleton | done (2026-11-27) | Demo and integration tests pass against Compose on Postgres 16; 53 unit tests; mypy strict. Tool tokens are already minted per call (exchange endpoint and DPoP replay cache in M4). ADR 0001. |
 | 2 | Policy and limits | not started | |
 | 3 | Human sign-off | not started | |
 | 4 | Exchange and delegation | not started | |

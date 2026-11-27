@@ -1,0 +1,52 @@
+# Copyright 2026 Noel Kirthiraj
+# SPDX-License-Identifier: Apache-2.0
+name: ci
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    name: lint, types, unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10
+      - run: uv sync --all-extras --frozen
+      - run: uv run ruff check .
+      - run: uv run ruff format --check .
+      - run: uv run mypy
+      - run: uv run pytest -q
+
+  stack:
+    name: compose stack, demo, integration, examples
+    runs-on: ubuntu-latest
+    needs: checks
+    env:
+      HAS_ANTHROPIC_KEY: ${{ secrets.ANTHROPIC_API_KEY != '' }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10
+      - run: uv sync --all-extras --frozen
+      - run: docker compose up -d --build --wait
+      - run: scripts/demo.sh
+      - run: uv run pytest -m integration -q
+        env:
+          MANDATARY_URL: http://localhost:8080
+      - name: examples/claude-agent-sdk (scripted runtime, real gateway)
+        run: uv run python examples/claude-agent-sdk/agent.py --mode scripted
+      - name: examples/claude-agent-sdk (live model, release tags only)
+        if: startsWith(github.ref, 'refs/tags/v') && env.HAS_ANTHROPIC_KEY == 'true'
+        run: uv run python examples/claude-agent-sdk/agent.py --mode live
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      - if: failure()
+        run: docker compose logs
+      - if: always()
+        run: docker compose down -v

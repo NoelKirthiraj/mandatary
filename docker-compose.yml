@@ -1,0 +1,66 @@
+# Copyright 2026 Noel Kirthiraj
+# SPDX-License-Identifier: Apache-2.0
+#
+# Local reference deployment: the gateway, its Postgres store and two demo tools.
+# Development only: the gateway runs the dev identity adapter and generates its own keys.
+name: mandatary
+
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_DB: mandatary
+      POSTGRES_USER: mandatary
+      POSTGRES_PASSWORD: ${MANDATARY_DB_PASSWORD:-mandatary-dev-only}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U mandatary -d mandatary"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  gateway:
+    build: .
+    image: mandatary:dev
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      MANDATARY_ISSUER: ${MANDATARY_ISSUER:-http://localhost:8080}
+      MANDATARY_DATABASE_URL: postgresql+psycopg://mandatary:${MANDATARY_DB_PASSWORD:-mandatary-dev-only}@postgres:5432/mandatary
+    ports:
+      - "8080:8080"
+    volumes:
+      - gateway-keys:/var/lib/mandatary
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8080/healthz')"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  tools:
+    image: mandatary:dev
+    depends_on:
+      gateway:
+        condition: service_healthy
+    environment:
+      MANDATARY_ISSUER: ${MANDATARY_ISSUER:-http://localhost:8080}
+      MANDATARY_JWKS_URL: http://gateway:8080/.well-known/jwks.json
+    command: ["uvicorn", "examples.demo_tools.app:create_app", "--factory", "--host", "0.0.0.0", "--port", "8081"]
+
+  # Crypto helpers for scripts/demo.sh (keygen, mandate signing, DPoP proofs). It holds the demo
+  # agent's and principal's keys in its own volume, never the gateway's.
+  cli:
+    image: mandatary:dev
+    profiles: ["cli"]
+    entrypoint: ["mandatary"]
+    environment:
+      MANDATARY_URL: http://gateway:8080
+    volumes:
+      - demo-keys:/demo
+
+volumes:
+  postgres-data:
+  gateway-keys:
+  demo-keys:

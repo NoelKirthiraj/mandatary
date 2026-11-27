@@ -1,0 +1,189 @@
+# Copyright 2026 Noel Kirthiraj
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""mandatary command line: chain verification and the dev adapter's crypto helpers.
+
+The crypto helpers exist so the HTTP API can be driven with curl. They print to stdout.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+from typing import Any
+
+import httpx2 as httpx
+
+from mandatary import mandate as mandate_mod
+from mandatary.dpop import create_proof
+from mandatary.evidence import verify_chain
+from mandatary.identity.dev import DevIdentityAdapter
+from mandatary.keys import ADMIN_TOKEN_FILE, generate_key, import_key, private_jwk, public_jwk
+from mandatary.registry import config_digest
+
+
+def _read_json(path: str) -> Any:
+    text = sys.stdin.read() if path == "-" else Path(path).read_text("utf-8")
+    return json.loads(text)
+
+
+def _admin_token(explicit: str | None, key_dir: Path) -> str:
+    if explicit:
+        return explicit
+    if os.environ.get("MANDATARY_ADMIN_TOKEN"):
+        return str(os.environ["MANDATARY_ADMIN_TOKEN"])
+    path = key_dir / ADMIN_TOKEN_FILE
+    if path.exists():
+        return path.read_text("utf-8").strip()
+    raise SystemExit("admin token required: --admin-token, MANDATARY_ADMIN_TOKEN or the dev key directory")
+
+
+def cmd_verify(args: argparse.Namespace) -> int:
+    if args.file:
+        loaded = _read_json(args.file)
+        events = loaded["events"] if isinstance(loaded, dict) else loaded
+    else:
+        if not args.corr_id:
+            raise SystemExit("give a corr_id or --file")
+        token = _admin_token(args.admin_token, Path(args.key_dir))
+        response = httpx.get(
+            f"{args.gateway.rstrip('/')}/v1/evidence/{args.corr_id}",
+            headers={"Authorization": f"Bearer {token}"},
+            timeout=30.0,
+        )
+        if response.status_code != 200:
+            print(f"FAIL could not fetch evidence: {response.status_code} {response.text}")
+            return 2
+        events = response.json()["events"]
+    if args.corr_id and events and events[0].get("corr_id") != args.corr_id:
+        print(f"FAIL events belong to {events[0].get('corr_id')}, not {args.corr_id}")
+        return 1
+    report = verify_chain(events)
+    if args.verbose:
+        for event in events:
+            decision = event.get("decision")
+            suffix = f" {decision['result']} {','.join(decision['rules_fired'])}" if decision else ""
+            tool = event.get("action", {}).get("tool")
+            print(f"  {event.get('seq'):>3} {event.get('type'):<16}{(' ' + tool) if tool else ''}{suffix}")
+    if report.ok:
+        print(f"OK chain verifies: {report.count} events in correlation {report.corr_id}")
+        return 0
+    print(f"FAIL chain does not verify for correlation {report.corr_id}:")
+    for problem in report.problems:
+        print(f"  - {problem}")
+    return 1
+
+
+def cmd_keygen(args: argparse.Namespace) -> int:
+    key = generate_key()
+    out = Path(args.out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        json.dump(private_jwk(key), handle)
+    print(json.dumps(public_jwk(key)))
+    return 0
+
+
+def _load_private(path: str) -> Any:
+    return import_key(_read_json(path))
+
+
+def cmd_public_jwk(args: argparse.Namespace) -> int:
+    print(json.dumps(public_jwk(_load_private(args.key))))
+    return 0
+
+
+def cmd_svid(args: argparse.Namespace) -> int:
+    agent_key = _load_private(args.key)
+    adapter = DevIdentityAdapter.from_dir(Path(args.key_dir))
+    print(adapter.issue_svid(args.id, str(agent_key.thumbprint()), args.audience, args.ttl))
+    return 0
+
+
+def cmd_dpop(args: argparse.Namespace) -> int:
+    print(create_proof(_load_private(args.key), args.method, args.url, access_token=args.token))
+    return 0
+
+
+def cmd_sign_mandate(args: argparse.Namespace) -> int:
+    print(json.dumps(mandate_mod.sign(_read_json(args.mandate), _load_private(args.key))))
+    return 0
+
+
+def cmd_config_digest(args: argparse.Namespace) -> int:
+    print(config_digest(_read_json(args.config)))
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    default_gateway = os.environ.get("MANDATARY_URL", "http://localhost:8080")
+    default_key_dir = os.environ.get("MANDATARY_DEV_KEY_DIR", ".mandatary")
+    parser = argparse.ArgumentParser(prog="mandatary", description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    verify = sub.add_parser("verify", help="verify the evidence chain of one correlation")
+    verify.add_argument("corr_id", nargs="?")
+    verify.add_argument("--gateway", default=default_gateway)
+    verify.add_argument("--admin-token")
+    verify.add_argument("--key-dir", default=default_key_dir)
+    verify.add_argument("--file", help="verify an exported events JSON file instead of fetching")
+    verify.add_argument("-v", "--verbose", action="store_true")
+    verify.set_defaults(func=cmd_verify)
+
+    dev = sub.add_parser("dev", help="dev identity adapter helpers (never for production)")
+    dev_sub = dev.add_subparsers(dest="dev_command", required=True)
+    keygen = dev_sub.add_parser("keygen", help="generate a P-256 key; writes the private JWK, prints the public")
+    keygen.add_argument("--out", required=True)
+    keygen.set_defaults(func=cmd_keygen)
+    pub = dev_sub.add_parser("public-jwk", help="print the public JWK of a private key file")
+    pub.add_argument("--key", required=True)
+    pub.set_defaults(func=cmd_public_jwk)
+    svid = dev_sub.add_parser("svid", help="issue a dev JWT SVID bound to an agent key")
+    svid.add_argument("--key", required=True, help="the agent's private JWK file")
+    svid.add_argument("--id", required=True, help="workload id, e.g. spiffe://dev.mandatary/agent/x")
+    svid.add_argument("--audience", default=default_gateway)
+    svid.add_argument("--key-dir", default=default_key_dir)
+    svid.add_argument("--ttl", type=int, default=3600)
+    svid.set_defaults(func=cmd_svid)
+    dpop = dev_sub.add_parser("dpop", help="create a DPoP proof for one request")
+    dpop.add_argument("--key", required=True)
+    dpop.add_argument("--method", default="POST")
+    dpop.add_argument("--url", required=True)
+    dpop.add_argument("--token", help="access token to bind with ath")
+    dpop.set_defaults(func=cmd_dpop)
+
+    mandate = sub.add_parser("mandate", help="task mandates")
+    mandate_sub = mandate.add_subparsers(dest="mandate_command", required=True)
+    sign = mandate_sub.add_parser("sign", help="sign a mandate with a principal key; prints the signed mandate")
+    sign.add_argument("mandate", help="mandate JSON file, or - for stdin")
+    sign.add_argument("--key", required=True)
+    sign.set_defaults(func=cmd_sign_mandate)
+
+    digest = sub.add_parser("config-digest", help="print the configuration digest of an agent config")
+    digest.add_argument("config", help="config JSON file, or - for stdin")
+    digest.set_defaults(func=cmd_config_digest)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    result: int = args.func(args)
+    return result
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

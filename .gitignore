@@ -29,3 +29,6 @@ console/dist/
 # Editors
 .idea/
 .vscode/
+
+# Dev adapter generated keys and local database
+.mandatary/

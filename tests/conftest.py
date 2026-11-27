@@ -1,0 +1,174 @@
+# Copyright 2026 Noel Kirthiraj
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Unit-test harness: the real gateway and demo tools, in process, on SQLite. No network."""
+
+from __future__ import annotations
+
+import uuid
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass, field
+from datetime import timedelta
+from pathlib import Path
+from typing import Any
+
+import httpx2 as httpx
+import pytest
+from fastapi.testclient import TestClient
+from joserfc.jwk import ECKey
+from sqlalchemy import Engine
+
+from examples.demo_tools.app import TOOLS
+from examples.demo_tools.app import create_app as create_tools_app
+from mandatary import mandate as mandate_mod
+from mandatary.canonical import isoformat, utc_now
+from mandatary.client import AdminClient, AgentClient
+from mandatary.config import Settings
+from mandatary.db import make_engine
+from mandatary.gateway import create_app
+from mandatary.identity.dev import DevIdentityAdapter
+from mandatary.keys import generate_key, public_jwk
+from mandatary.registry import config_digest
+
+ISSUER = "http://testserver"
+TOOL_HOST = "http://tools.test"
+AGENT_ID = "spiffe://dev.mandatary/agent/ap-reconciler"
+PRINCIPAL = {"sub": "controller@example.ca", "idp": "https://idp.example.ca", "auth_level": "phishing-resistant"}
+
+
+def agent_config(manifest: list[str] | None = None) -> dict[str, Any]:
+    return {
+        "system_prompt_digest": "sha256:" + "a" * 64,
+        "model": {"provider": "anthropic", "id": "claude-opus-5-5"},
+        "tool_manifest": manifest or ["invoices.lookup", "payments.initiate"],
+        "routing_policy_version": "none",
+    }
+
+
+def agent_record(agent_id: str = AGENT_ID, config: dict[str, Any] | None = None, **overrides: Any) -> dict[str, Any]:
+    record: dict[str, Any] = {
+        "agent_id": agent_id,
+        "display_name": "Accounts payable reconciler",
+        "owner": "ap-team@example.ca",
+        "purpose": "Reconcile vendor invoices against the ledger",
+        "risk_tier": "E23:medium",
+        "lifecycle_state": "approved",
+        "config": config or agent_config(),
+        "workload_identity": {"type": "dev", "id": agent_id},
+        "approval_policy_ref": "approval/default",
+    }
+    record.update(overrides)
+    return record
+
+
+def unsigned_mandate(agent_id: str = AGENT_ID, **overrides: Any) -> dict[str, Any]:
+    now = utc_now()
+    mandate: dict[str, Any] = {
+        "mandate_id": str(uuid.uuid4()),
+        "principal": dict(PRINCIPAL),
+        "agent_id": agent_id,
+        "parent_mandate_id": None,
+        "outcome": "Look up invoice INV-1001 and report its status",
+        "permitted_tools": ["invoices.lookup"],
+        "limits": {"max_calls": 10},
+        "impact_tier": 1,
+        "approval_policy_ref": "approval/default",
+        "not_before": isoformat(now - timedelta(minutes=1)),
+        "expires": isoformat(now + timedelta(hours=1)),
+    }
+    mandate.update(overrides)
+    return mandate
+
+
+@dataclass
+class World:
+    """A running gateway with the two demo tools registered and one trusted principal."""
+
+    settings: Settings
+    engine: Engine
+    gateway: TestClient
+    tools: TestClient
+    admin: AdminClient
+    principal_key: ECKey
+    ca: DevIdentityAdapter
+    tool_requests: list[httpx.Request] = field(default_factory=list)
+    before_tool_call: list[Callable[[httpx.Request], None]] = field(default_factory=list)
+
+    def enrol(self, **overrides: Any) -> dict[str, Any]:
+        return dict(self.admin.enrol_agent(agent_record(**overrides))["agent"])
+
+    def sign(self, mandate: dict[str, Any], key: ECKey | None = None) -> dict[str, Any]:
+        return mandate_mod.sign(mandate, key or self.principal_key)
+
+    def agent(
+        self,
+        agent_id: str = AGENT_ID,
+        config: dict[str, Any] | None = None,
+        key: ECKey | None = None,
+        svid_for: str | None = None,
+        svid_key: ECKey | None = None,
+    ) -> AgentClient:
+        key = key or generate_key()
+        svid = self.ca.issue_svid(svid_for or agent_id, str((svid_key or key).thumbprint()), ISSUER)
+        return AgentClient(
+            base_url=ISSUER,
+            agent_key=key,
+            workload_credential=svid,
+            config_digest=config_digest(config or agent_config()),
+            http=self.gateway,
+        )
+
+
+@pytest.fixture
+def world(tmp_path: Path) -> Iterator[World]:
+    settings = Settings(issuer=ISSUER, database_url="sqlite://", dev_key_dir=tmp_path / "keys")
+    engine = make_engine(settings.database_url)
+    holder: dict[str, TestClient] = {}
+
+    tools_app = create_tools_app(ISSUER, jwks_loader=lambda: holder["gateway"].get("/.well-known/jwks.json").json())
+    tools_client = TestClient(tools_app)
+    requests: list[httpx.Request] = []
+    hooks: list[Callable[[httpx.Request], None]] = []
+
+    def route_to_tools(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        for hook in hooks:
+            hook(request)
+        response = tools_client.request(
+            request.method, request.url.path, content=request.content, headers=dict(request.headers)
+        )
+        return httpx.Response(response.status_code, content=response.content, headers=response.headers)
+
+    tool_http = httpx.Client(transport=httpx.MockTransport(route_to_tools))
+    app = create_app(settings, engine=engine, tool_client=tool_http, create_tables=True)
+    gateway = TestClient(app)
+    holder["gateway"] = gateway
+    state = app.state.gateway
+    admin = AdminClient(ISSUER, state.admin_token, http=gateway)
+    for tool_id, (audience, action) in TOOLS.items():
+        admin.register_tool(tool_id, audience, action, f"{TOOL_HOST}/invoke/{tool_id}")
+    principal_key = generate_key()
+    admin.register_principal(PRINCIPAL["sub"], PRINCIPAL["idp"], public_jwk(principal_key))
+    yield World(
+        settings=settings,
+        engine=engine,
+        gateway=gateway,
+        tools=tools_client,
+        admin=admin,
+        principal_key=principal_key,
+        ca=DevIdentityAdapter.from_dir(settings.dev_key_dir),
+        tool_requests=requests,
+        before_tool_call=hooks,
+    )
+    gateway.close()
+    tools_client.close()
