@@ -89,12 +89,13 @@ curl -X POST localhost:8080/v1/tools -H "Authorization: Bearer $ADMIN" -H 'Conte
        "impact_tier":2,"state_changing":true,"spend_arg":"amount_cad"}'
 ```
 
-**2. Trust a principal's signing key.**
+**2. Trust a principal's signing key, with their entitlement.** The entitlement is the most any mandate they sign may grant: the tools, and optional ceilings on `max_calls`, `max_spend_cad` and `max_state_changes`. A mandate beyond it is refused at issuance ([ADR 0011](docs/adr/0011-principal-entitlements-and-oversight-measures.md)); `PUT /v1/principals/{sub}/entitlement` changes it.
 
 ```sh
 mandatary dev keygen --out principal.jwk      # prints the public JWK
 curl -X POST localhost:8080/v1/principals -H "Authorization: Bearer $ADMIN" -H 'Content-Type: application/json' \
-  -d '{"sub":"controller@example.ca","idp":"https://idp.example.ca","jwk":<public JWK>}'
+  -d '{"sub":"controller@example.ca","idp":"https://idp.example.ca","jwk":<public JWK>,
+       "entitlement":{"tools":["invoices.lookup","payments.initiate"],"limits":{"max_spend_cad":25000}}}'
 ```
 
 **3. Enrol the agent.** The gateway computes the configuration digest from `config` and records it, with a lineage entry and an `enrol` evidence event.
@@ -256,7 +257,7 @@ The implementation produces its own evidence of conformance (whitepaper section 
 
 ## Refusals
 
-When the gateway refuses a request before the policy decision point runs, it records a `decision` event with `policy_version` `issuer-checks@m1` and the failed check in `rules_fired` ([ADR 0001](docs/adr/0001-record-gateway-refusals-as-decision-events.md)). Token issuance checks run in this order: `mandate-schema-invalid`, `mandate-signer-unknown`, `mandate-signer-not-principal`, `delegation-not-issued-by-gateway`, `mandate-revoked`, `mandate-signature-invalid`, `argument-rule-invalid`, `approval-policy-unknown`, `mandate-not-yet-valid`, `mandate-expired`, `mandate-replayed`, `agent-not-registered`, `identity-adapter-not-enabled`, `workload-credential-invalid`, `dpop-proof-invalid`, `workload-key-mismatch`, `workload-credential-rebound`, `dpop-proof-replayed`, `agent-not-approved`, `workload-identity-mismatch`, `config-attestation-missing`, `config-attester-unknown`, `config-attestation-invalid`, `config-attestation-mismatch`, `config-attestation-expired`, `config-digest-mismatch`, `tool-not-in-manifest`, `tool-not-registered`. Invocation checks: `task-not-active`, `dpop-proof-invalid`, `token-sender-mismatch`, `dpop-proof-replayed`, `task-token-invalid`, `agent-config-changed`. A call to a model outside the agent's configuration is recorded with `policy_version` `model-checks@m7`: `model-not-in-configuration`. Refused approval attempts are recorded with `policy_version` `approval-checks@m3`: `approval-payload-mismatch`, `approval-stale`, `approver-tier-insufficient`, `approver-is-principal`.
+When the gateway refuses a request before the policy decision point runs, it records a `decision` event with `policy_version` `issuer-checks@m1` and the failed check in `rules_fired` ([ADR 0001](docs/adr/0001-record-gateway-refusals-as-decision-events.md)). Token issuance checks run in this order: `mandate-schema-invalid`, `mandate-signer-unknown`, `mandate-signer-not-principal`, `delegation-not-issued-by-gateway`, `mandate-revoked`, `mandate-signature-invalid`, `argument-rule-invalid`, `approval-policy-unknown`, `mandate-not-yet-valid`, `mandate-expired`, `mandate-replayed`, `agent-not-registered`, `identity-adapter-not-enabled`, `workload-credential-invalid`, `dpop-proof-invalid`, `workload-key-mismatch`, `workload-credential-rebound`, `dpop-proof-replayed`, `agent-not-approved`, `workload-identity-mismatch`, `config-attestation-missing`, `config-attester-unknown`, `config-attestation-invalid`, `config-attestation-mismatch`, `config-attestation-expired`, `config-digest-mismatch`, `tool-not-in-manifest`, `tool-not-registered`, `principal-entitlement-exceeded`, `principal-limit-exceeded`. Invocation checks: `task-not-active`, `dpop-proof-invalid`, `token-sender-mismatch`, `dpop-proof-replayed`, `task-token-invalid`, `agent-config-changed`. A call to a model outside the agent's configuration is recorded with `policy_version` `model-checks@m7`: `model-not-in-configuration`. Refused approval attempts are recorded with `policy_version` `approval-checks@m3`: `approval-payload-mismatch`, `approval-stale`, `approver-tier-insufficient`, `approver-is-principal`.
 
 ## Development
 

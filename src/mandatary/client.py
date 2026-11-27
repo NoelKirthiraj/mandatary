@@ -18,6 +18,7 @@ from __future__ import annotations
 import time
 from dataclasses import dataclass, field
 from typing import Any
+from urllib.parse import quote
 
 import httpx2 as httpx
 from joserfc.jwk import ECKey
@@ -184,8 +185,16 @@ class AdminClient:
         }
         self._request("POST", "/v1/tools", 201, body)
 
-    def register_principal(self, sub: str, idp: str, jwk: dict[str, Any]) -> str:
-        return str(self._request("POST", "/v1/principals", 201, {"sub": sub, "idp": idp, "jwk": jwk})["kid"])
+    def register_principal(self, sub: str, idp: str, jwk: dict[str, Any], *, entitlement: dict[str, Any]) -> str:
+        """Trust a principal's signing key. ``entitlement`` is the most their mandates may grant:
+        ``{"tools": [...], "limits": {"max_calls": ..., "max_spend_cad": ..., "max_state_changes": ...}}``,
+        limits optional (ADR 0011)."""
+        body = {"sub": sub, "idp": idp, "jwk": jwk, "entitlement": entitlement}
+        return str(self._request("POST", "/v1/principals", 201, body)["kid"])
+
+    def set_entitlement(self, sub: str, entitlement: dict[str, Any]) -> dict[str, Any]:
+        """Replace a principal's entitlement; it applies to the next mandate they present."""
+        return dict(self._request("PUT", f"/v1/principals/{quote(sub, safe='')}/entitlement", 200, entitlement))
 
     def dev_svid(self, workload_id: str, jwk: dict[str, Any]) -> str:
         """Dev identity adapter only: provision a workload credential bound to ``jwk``."""

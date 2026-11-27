@@ -69,7 +69,7 @@
           "monitoring": {
             "type": "object",
             "additionalProperties": false,
-            "required": ["tasks", "decisions", "approvals", "kills", "last_activity"],
+            "required": ["tasks", "decisions", "approvals", "kills", "last_activity", "delegation_depth", "approvals_by_tier"],
             "description": "Operational measures (whitepaper 9.4), from the evidence log",
             "properties": {
               "tasks": {"type": "object", "additionalProperties": false, "required": ["total", "active", "closed", "killed"], "properties": {"total": {"type": "integer"}, "active": {"type": "integer"}, "closed": {"type": "integer"}, "killed": {"type": "integer"}}},
@@ -78,6 +78,27 @@
               "approvals": {"type": "object", "additionalProperties": false, "required": ["approved", "rejected", "timeout", "killed"], "properties": {"approved": {"type": "integer"}, "rejected": {"type": "integer"}, "timeout": {"type": "integer"}, "killed": {"type": "integer"}}},
               "kills": {"type": "integer"},
               "max_delegation_depth": {"type": "integer"},
+              "delegation_depth": {"type": "object", "description": "Tasks by delegation depth", "propertyNames": {"pattern": "^[0-9]+$"}, "additionalProperties": {"type": "integer"}},
+              "approvals_by_tier": {
+                "type": "object",
+                "description": "Approval requests by the tier they were routed at; the rate is approved over human decisions, the median runs from escalation to decision (whitepaper 9.4)",
+                "propertyNames": {"pattern": "^[0-9]+$"},
+                "additionalProperties": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["requested", "approved", "rejected", "timeout", "killed", "pending", "approval_rate", "median_seconds_to_decision"],
+                  "properties": {
+                    "requested": {"type": "integer"},
+                    "approved": {"type": "integer"},
+                    "rejected": {"type": "integer"},
+                    "timeout": {"type": "integer"},
+                    "killed": {"type": "integer"},
+                    "pending": {"type": "integer"},
+                    "approval_rate": {"type": ["number", "null"], "minimum": 0, "maximum": 1},
+                    "median_seconds_to_decision": {"type": ["number", "null"], "minimum": 0}
+                  }
+                }
+              },
               "last_activity": {"type": ["string", "null"], "format": "date-time"}
             }
           }

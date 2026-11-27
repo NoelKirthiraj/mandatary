@@ -72,6 +72,17 @@ class ToolRow(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
 
+class PrincipalRow(Base):
+    """A principal's entitlement: the most any mandate they sign may grant (whitepaper 5.2, ADR 0011)."""
+
+    __tablename__ = "principals"
+    sub: Mapped[str] = mapped_column(String(512), primary_key=True)
+    idp: Mapped[str] = mapped_column(String(512))
+    entitlement: Mapped[dict[str, Any]] = mapped_column(JSONType)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
 class PrincipalKeyRow(Base):
     """Trust store: public keys allowed to sign mandates, each bound to one principal."""
 

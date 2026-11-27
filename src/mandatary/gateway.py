@@ -33,7 +33,7 @@ from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from joserfc.jwk import ECKey
 from opentelemetry.trace import Tracer, TracerProvider
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import Engine, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
@@ -51,6 +51,7 @@ from mandatary.db import (
     MandateRow,
     PolicyVersionRow,
     PrincipalKeyRow,
+    PrincipalRow,
     SigningKeyRow,
     TaskRow,
     ToolRow,
@@ -83,6 +84,7 @@ from mandatary.registry import (
     register_attester,
     register_principal_key,
     register_tool,
+    set_entitlement,
     update_config,
 )
 from mandatary.sealing import stored_seal
@@ -230,10 +232,35 @@ class ToolRegistration(BaseModel):
     spend_arg: str | None = Field(default=None, min_length=1)
 
 
+class EntitlementLimits(BaseModel):
+    """Ceilings on a mandate's cumulative limits. A ceiling that is set must be met by the mandate."""
+
+    model_config = ConfigDict(extra="forbid")
+    max_calls: int | None = Field(default=None, ge=0, strict=True)
+    max_spend_cad: int | float | None = Field(default=None, ge=0)
+    max_state_changes: int | None = Field(default=None, ge=0, strict=True)
+
+
+class Entitlement(BaseModel):
+    """The most any mandate a principal signs may grant (whitepaper 5.2, ADR 0011)."""
+
+    model_config = ConfigDict(extra="forbid")
+    tools: list[str] = Field(min_length=1)
+    limits: EntitlementLimits | None = None
+
+    def stored(self) -> dict[str, Any]:
+        out: dict[str, Any] = {"tools": sorted(set(self.tools))}
+        limits = self.limits.model_dump(exclude_none=True) if self.limits else {}
+        if limits:
+            out["limits"] = limits
+        return out
+
+
 class PrincipalRegistration(BaseModel):
     sub: str
     idp: str
     jwk: dict[str, Any]
+    entitlement: Entitlement
 
 
 class DevSvidRequest(BaseModel):
@@ -395,16 +422,30 @@ def create_app(
     @app.post("/v1/principals", status_code=201)
     def post_principal(body: PrincipalRegistration, session: DB, _: Admin) -> dict[str, Any]:
         try:
-            kid = register_principal_key(session, body.sub, body.idp, body.jwk)
+            kid = register_principal_key(session, body.sub, body.idp, body.jwk, body.entitlement.stored())
         except RegistryError as exc:
             raise _error(exc.status, exc.rule, str(exc)) from exc
-        return {"kid": kid, "sub": body.sub, "idp": body.idp}
+        return {"kid": kid, "sub": body.sub, "idp": body.idp, "entitlement": body.entitlement.stored()}
+
+    @app.put("/v1/principals/{sub}/entitlement")
+    def put_entitlement(sub: str, body: Entitlement, session: DB, _: Admin) -> dict[str, Any]:
+        try:
+            return set_entitlement(session, sub, body.stored())
+        except RegistryError as exc:
+            raise _error(exc.status, exc.rule, str(exc)) from exc
 
     @app.get("/v1/principals")
     def list_principals(session: DB, _: Admin) -> dict[str, Any]:
-        """Every principal key ever registered, so mandates and principal kills can be verified."""
+        """Every principal key ever registered, so mandates and principal kills can be verified,
+        with the entitlement of the principal it belongs to."""
+        entitlements = {p.sub: p.entitlement for p in session.scalars(select(PrincipalRow))}
         rows = session.scalars(select(PrincipalKeyRow).order_by(PrincipalKeyRow.created_at))
-        return {"principals": [{"kid": r.kid, "sub": r.sub, "idp": r.idp, "jwk": r.jwk} for r in rows]}
+        return {
+            "principals": [
+                {"kid": r.kid, "sub": r.sub, "idp": r.idp, "jwk": r.jwk, "entitlement": entitlements.get(r.sub)}
+                for r in rows
+            ]
+        }
 
     @app.post("/v1/attesters", status_code=201)
     def post_attester(body: AttesterRegistration, session: DB, _: Admin) -> dict[str, Any]:

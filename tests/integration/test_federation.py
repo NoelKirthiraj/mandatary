@@ -71,7 +71,9 @@ def admin() -> AdminClient:
 def parties(admin: AdminClient) -> dict[str, Any]:
     principal, attester = generate_key(), generate_key()
     sub = f"controller-{uuid.uuid4().hex[:6]}@example.ca"
-    admin.register_principal(sub, "https://idp.example.ca", public_jwk(principal))
+    admin.register_principal(
+        sub, "https://idp.example.ca", public_jwk(principal), entitlement={"tools": ["invoices.lookup"]}
+    )
     admin.register_attester(f"pipeline-{uuid.uuid4().hex[:6]}", public_jwk(attester))
     return {"principal": principal, "sub": sub, "attester": attester}
 

@@ -24,7 +24,7 @@ from mandatary.config import Settings
 from mandatary.db import make_engine
 from mandatary.gateway import create_app
 from mandatary.policy import PolicyLoadError
-from tests.conftest import World, agent_config, unsigned_mandate
+from tests.conftest import PRINCIPAL, World, agent_config, unsigned_mandate
 
 BOTH = ["invoices.lookup", "payments.initiate"]
 
@@ -98,6 +98,7 @@ def test_tier_three_tool_returns_escalate_and_is_not_called(world: World) -> Non
         impact_tier=3,
         state_changing=True,
     )
+    world.admin.set_entitlement(PRINCIPAL["sub"], {"tools": [*BOTH, "vendors.update_bank_details"]})
     agent = start(
         world,
         manifest=[*BOTH, "vendors.update_bank_details"],

@@ -25,6 +25,7 @@ import uuid
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from joserfc import jwt
@@ -46,6 +47,7 @@ from mandatary.db import (
     DelegationRow,
     MandateRow,
     PrincipalKeyRow,
+    PrincipalRow,
     TaskRow,
     ToolRow,
     WorkloadCredentialRow,
@@ -83,6 +85,35 @@ class IssuedTask:
     task_token: str
     expires_in: int
     claims: dict[str, Any]
+
+
+def _amount(value: Any) -> Decimal | None:
+    if isinstance(value, bool) or not isinstance(value, int | float | str):
+        return None
+    try:
+        return Decimal(str(value))
+    except InvalidOperation:
+        return None
+
+
+def _check_entitlement(session: Session, mandate: Mapping[str, Any]) -> None:
+    """Refuse a mandate that permits a tool, or a limit, beyond what its principal may grant.
+    A principal with no entitlement may grant nothing (fail closed)."""
+    sub = mandate["principal"]["sub"]
+    principal = session.get(PrincipalRow, sub)
+    _check(principal is not None, "principal-entitlement-exceeded", f"{sub} has no entitlement")
+    assert principal is not None
+    entitlement = principal.entitlement
+    outside = sorted(set(mandate["permitted_tools"]) - set(entitlement["tools"]))
+    _check(not outside, "principal-entitlement-exceeded", f"{sub} is not entitled to grant {outside}")
+    limits = mandate.get("limits") or {}
+    for name, ceiling in (entitlement.get("limits") or {}).items():
+        granted = _amount(limits.get(name))
+        _check(
+            granted is not None and granted <= Decimal(str(ceiling)),
+            "principal-limit-exceeded",
+            f"{name}: the mandate grants {limits.get(name, 'no limit')}, {sub} may grant at most {ceiling}",
+        )
 
 
 def _check(condition: bool, rule: str, message: str) -> None:
@@ -288,6 +319,11 @@ def _issue(
     known = set(session.scalars(select(ToolRow.tool_id).where(ToolRow.tool_id.in_(mandate["permitted_tools"]))))
     unknown = sorted(set(mandate["permitted_tools"]) - known)
     _check(not unknown, "tool-not-registered", f"mandate permits unregistered tools: {unknown}")
+
+    # (d) A root mandate grants nothing beyond its principal's entitlement (whitepaper 5.2, ADR 0011).
+    # A delegated mandate is bounded by its parent, which was bounded here.
+    if mandate.get("parent_mandate_id") is None:
+        _check_entitlement(session, mandate)
 
     # All checks passed. Evidence first, then state, in one transaction (invariant 3).
     issued_at = int(time.time())

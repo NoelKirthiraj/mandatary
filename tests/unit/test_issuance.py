@@ -77,7 +77,9 @@ def _unknown_signer(world: World) -> tuple[AgentClient, dict[str, Any]]:
 def _other_principal(world: World) -> tuple[AgentClient, dict[str, Any]]:
     world.enrol()
     mallory = generate_key()
-    world.admin.register_principal("mallory@example.ca", "https://idp.example.ca", public_jwk(mallory))
+    world.admin.register_principal(
+        "mallory@example.ca", "https://idp.example.ca", public_jwk(mallory), entitlement={"tools": ["invoices.lookup"]}
+    )
     return world.agent(), world.sign(unsigned_mandate(), key=mallory)
 
 

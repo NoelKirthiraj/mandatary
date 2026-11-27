@@ -24,6 +24,7 @@ Neither export carries argument values, tool results or key material.
 
 from __future__ import annotations
 
+import statistics
 import uuid
 from collections import Counter
 from typing import Any
@@ -34,10 +35,39 @@ from sqlalchemy.orm import Session
 from mandatary import __version__
 from mandatary.canonical import isoformat, utc_now
 from mandatary.config import Settings
-from mandatary.db import AgentRow, EvidenceRow, TaskRow, ToolRow
+from mandatary.db import AgentRow, ApprovalRow, EvidenceRow, TaskRow, ToolRow
+from mandatary.execution import aware
 from mandatary.policy import Policy
 
 CYCLONEDX_VERSION = "1.7"
+
+
+def _approvals_by_tier(session: Session, agent_id: str) -> dict[str, dict[str, Any]]:
+    """Whitepaper 9.4: approval rate and median time-to-decision, by the tier a request was routed at.
+
+    The rate is the share of human decisions that approved; timeouts and kills are not human
+    decisions. An approval the policy re-check then refused (``denied``) was still approved by the
+    human. The median runs from escalation to decision, in seconds, over human decisions only.
+    """
+    tiers: dict[int, dict[str, Any]] = {}
+    for row in session.scalars(select(ApprovalRow).where(ApprovalRow.agent_id == agent_id)):
+        tier = tiers.setdefault(
+            row.tier,
+            {"requested": 0, "approved": 0, "rejected": 0, "timeout": 0, "killed": 0, "pending": 0, "_seconds": []},
+        )
+        tier["requested"] += 1
+        status = "approved" if row.status == "denied" else row.status
+        tier[status] += 1
+        if status in ("approved", "rejected") and row.resolved_at is not None:
+            tier["_seconds"].append((aware(row.resolved_at) - aware(row.created_at)).total_seconds())
+    out: dict[str, dict[str, Any]] = {}
+    for number, tier in sorted(tiers.items()):
+        seconds = tier.pop("_seconds")
+        decided = tier["approved"] + tier["rejected"]
+        tier["approval_rate"] = round(tier["approved"] / decided, 4) if decided else None
+        tier["median_seconds_to_decision"] = float(statistics.median(seconds)) if seconds else None
+        out[str(number)] = tier
+    return out
 
 
 def _monitoring(session: Session, agent_id: str) -> dict[str, Any]:
@@ -49,6 +79,9 @@ def _monitoring(session: Session, agent_id: str) -> dict[str, Any]:
         )
     )
     depth = session.scalar(select(func.max(TaskRow.depth)).where(TaskRow.agent_id == agent_id))
+    depths = session.execute(
+        select(TaskRow.depth, func.count()).where(TaskRow.agent_id == agent_id).group_by(TaskRow.depth)
+    ).all()
     decisions: Counter[str] = Counter()
     denials: Counter[str] = Counter()
     approvals: Counter[str] = Counter()
@@ -78,6 +111,8 @@ def _monitoring(session: Session, agent_id: str) -> dict[str, Any]:
         "approvals": {k: approvals.get(k, 0) for k in ("approved", "rejected", "timeout", "killed")},
         "kills": kills,
         "max_delegation_depth": int(depth or 0),
+        "delegation_depth": {str(d): int(n) for d, n in sorted(depths)},
+        "approvals_by_tier": _approvals_by_tier(session, agent_id),
         "last_activity": last,
     }
 

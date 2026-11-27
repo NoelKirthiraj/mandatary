@@ -20,7 +20,7 @@ CLI="${MANDATARY_CLI:-docker compose --progress quiet run --rm -T cli}"
 KEYS="${MANDATARY_DEMO_KEY_DIR:-/demo}"
 RUN_ID="$(date +%s)-$RANDOM"
 AGENT_ID="spiffe://dev.mandatary/agent/ap-reconciler-${RUN_ID}"
-PRINCIPAL_SUB="controller@example.ca"
+PRINCIPAL_SUB="demo-controller@example.ca"
 PRINCIPAL_IDP="https://idp.example.ca"
 
 step() { printf '\n\033[1m== %s\033[0m\n' "$*"; }
@@ -59,7 +59,8 @@ done
 step "2. Trust the principal's signing key"
 PRINCIPAL_JWK="$(cli dev keygen --out "${KEYS}/principal-${RUN_ID}.jwk")"
 post /v1/principals "$(jq -nc --arg s "$PRINCIPAL_SUB" --arg i "$PRINCIPAL_IDP" --argjson k "$PRINCIPAL_JWK" \
-    '{sub:$s, idp:$i, jwk:$k}')" 201 "${ADMIN[@]}" | jq -c .
+    '{sub:$s, idp:$i, jwk:$k, entitlement:{tools:["invoices.lookup","payments.initiate"], limits:{max_spend_cad:25000}}}')" \
+    201 "${ADMIN[@]}" | jq -c .
 
 step "3. Enrol the agent with its approved configuration"
 AGENT_JWK="$(cli dev keygen --out "${KEYS}/agent-${RUN_ID}.jwk")"

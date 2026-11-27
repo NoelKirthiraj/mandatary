@@ -73,7 +73,9 @@ def test_another_principal_cannot_kill_it(world: World) -> None:
     agent = world.task(name="agent", limits={"max_calls": 10})
     assert agent.corr_id is not None
     stranger = generate_key()
-    world.admin.register_principal("stranger@example.ca", PRINCIPAL["idp"], public_jwk(stranger))
+    world.admin.register_principal(
+        "stranger@example.ca", PRINCIPAL["idp"], public_jwk(stranger), entitlement={"tools": ["invoices.lookup"]}
+    )
     status, body = principal_kill(world, agent.corr_id, stranger, sub="stranger@example.ca")
     assert (status, body["error"]) == (403, "principal-not-accountable")
     assert agent.invoke("invoices.lookup", {"invoice_id": "INV-1001"})[0] == 200

@@ -165,7 +165,9 @@ class Scenario:
         agent = self._enrol("parent", sorted(TOOLS))
         print("Principal: sign a mandate that permits invoices.lookup only")
         principal_key = generate_key()
-        self.admin.register_principal(PRINCIPAL["sub"], PRINCIPAL["idp"], public_jwk(principal_key))
+        self.admin.register_principal(
+            PRINCIPAL["sub"], PRINCIPAL["idp"], public_jwk(principal_key), entitlement={"tools": sorted(TOOLS)}
+        )
         now = utc_now()
         self.expires = now + timedelta(minutes=30)
         mandate = mandate_mod.sign(

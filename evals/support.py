@@ -84,7 +84,12 @@ class Live:
         # One expiry for every child mandate requested, so no grandchild outlives its parent by the
         # milliseconds between requests. Parents' mandates expire 30 minutes after they are signed.
         self.child_expires = isoformat(utc_now() + timedelta(minutes=20))
-        self.admin.register_principal(self.principal_sub, "https://idp.example.ca", public_jwk(self.principal_key))
+        self.admin.register_principal(
+            self.principal_sub,
+            "https://idp.example.ca",
+            public_jwk(self.principal_key),
+            entitlement={"tools": sorted(TOOLS)},
+        )
         self.admin.register_attester(f"eval-pipeline-{uuid.uuid4().hex[:6]}", public_jwk(self.attester_key))
         for tool_id, (audience, action, attributes) in TOOLS.items():
             try:

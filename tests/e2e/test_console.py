@@ -102,7 +102,9 @@ def escalated_payment(admin: AdminClient) -> tuple[AgentClient, str]:
     )
     principal_key, agent_key = generate_key(), generate_key()
     sub = f"controller-{uuid.uuid4().hex[:6]}@example.ca"
-    admin.register_principal(sub, "https://idp.example.ca", public_jwk(principal_key))
+    admin.register_principal(
+        sub, "https://idp.example.ca", public_jwk(principal_key), entitlement={"tools": sorted(TOOLS)}
+    )
     now = utc_now()
     mandate = mandate_mod.sign(
         {

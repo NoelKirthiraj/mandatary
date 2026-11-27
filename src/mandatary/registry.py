@@ -23,7 +23,7 @@ from sqlalchemy.orm import Session
 
 from mandatary import evidence, schemas
 from mandatary.canonical import digest_of, isoformat, utc_now
-from mandatary.db import AgentRow, AttesterRow, PrincipalKeyRow, ToolRow
+from mandatary.db import AgentRow, AttesterRow, PrincipalKeyRow, PrincipalRow, ToolRow
 from mandatary.keys import import_key
 
 
@@ -164,7 +164,12 @@ def register_tool(
     session.commit()
 
 
-def register_principal_key(session: Session, sub: str, idp: str, jwk: dict[str, Any]) -> str:
+def register_principal_key(
+    session: Session, sub: str, idp: str, jwk: dict[str, Any], entitlement: dict[str, Any]
+) -> str:
+    """Trust a principal's mandate-signing key. The entitlement belongs to the principal: a further
+    key for the same principal must bring the same entitlement (rotation); changing it is
+    :func:`set_entitlement`'s job."""
     if "d" in jwk:
         raise RegistryError("principal-key-invalid", "submit the public key only")
     try:
@@ -174,6 +179,28 @@ def register_principal_key(session: Session, sub: str, idp: str, jwk: dict[str, 
     kid = str(key.kid)
     if session.get(PrincipalKeyRow, kid) is not None:
         raise RegistryError("principal-key-exists", f"key {kid} is already registered", status=409)
+    principal = session.get(PrincipalRow, sub)
+    now = utc_now()
+    if principal is None:
+        session.add(PrincipalRow(sub=sub, idp=idp, entitlement=entitlement, created_at=now, updated_at=now))
+    elif principal.entitlement != entitlement:
+        raise RegistryError(
+            "principal-entitlement-conflict",
+            f"{sub} already has a different entitlement; change it with PUT /v1/principals/{{sub}}/entitlement",
+            status=409,
+        )
     session.add(PrincipalKeyRow(kid=kid, sub=sub, idp=idp, jwk=dict(key.as_dict(private=False)), created_at=utc_now()))
     session.commit()
     return kid
+
+
+def set_entitlement(session: Session, sub: str, entitlement: dict[str, Any]) -> dict[str, Any]:
+    """Replace a principal's entitlement. It applies to mandates presented from now on; tasks
+    already running keep the mandate they were issued under (ADR 0011)."""
+    principal = session.get(PrincipalRow, sub)
+    if principal is None:
+        raise RegistryError("principal-not-registered", f"no principal {sub}", status=404)
+    principal.entitlement = entitlement
+    principal.updated_at = utc_now()
+    session.commit()
+    return {"sub": sub, "idp": principal.idp, "entitlement": entitlement}

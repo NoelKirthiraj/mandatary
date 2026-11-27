@@ -89,12 +89,13 @@ curl -X POST localhost:8080/v1/tools -H "Authorization: Bearer $ADMIN" -H 'Conte
        "impact_tier":2,"state_changing":true,"spend_arg":"amount_cad"}'
 ```
 
-**2. Faire confiance à la clé de signature d'un mandant.**
+**2. Faire confiance à la clé de signature d'un mandant, avec son droit d'octroi.** Le droit d'octroi est le maximum que peut accorder tout mandat qu'il signe : les outils et, au besoin, des plafonds pour `max_calls`, `max_spend_cad` et `max_state_changes`. Un mandat qui le dépasse est refusé à l'émission ([ADR 0011](docs/adr/0011-principal-entitlements-and-oversight-measures.md)); `PUT /v1/principals/{sub}/entitlement` le modifie.
 
 ```sh
 mandatary dev keygen --out principal.jwk      # prints the public JWK
 curl -X POST localhost:8080/v1/principals -H "Authorization: Bearer $ADMIN" -H 'Content-Type: application/json' \
-  -d '{"sub":"controller@example.ca","idp":"https://idp.example.ca","jwk":<public JWK>}'
+  -d '{"sub":"controller@example.ca","idp":"https://idp.example.ca","jwk":<public JWK>,
+       "entitlement":{"tools":["invoices.lookup","payments.initiate"],"limits":{"max_spend_cad":25000}}}'
 ```
 
 **3. Inscrire l'agent.** La passerelle calcule le condensé de configuration à partir de `config` et l'enregistre, avec une entrée de lignée et un événement de preuve `enrol`.
@@ -256,7 +257,7 @@ L'implémentation produit ses propres preuves de conformité (section 9 du livre
 
 ## Refus
 
-Lorsque la passerelle refuse une requête avant l'exécution du point de décision de politique, elle consigne un événement `decision` avec la `policy_version` `issuer-checks@m1` et la vérification échouée dans `rules_fired` ([ADR 0001](docs/adr/0001-record-gateway-refusals-as-decision-events.md)). Les vérifications d'émission de jetons s'exécutent dans cet ordre : `mandate-schema-invalid`, `mandate-signer-unknown`, `mandate-signer-not-principal`, `delegation-not-issued-by-gateway`, `mandate-revoked`, `mandate-signature-invalid`, `argument-rule-invalid`, `approval-policy-unknown`, `mandate-not-yet-valid`, `mandate-expired`, `mandate-replayed`, `agent-not-registered`, `identity-adapter-not-enabled`, `workload-credential-invalid`, `dpop-proof-invalid`, `workload-key-mismatch`, `workload-credential-rebound`, `dpop-proof-replayed`, `agent-not-approved`, `workload-identity-mismatch`, `config-attestation-missing`, `config-attester-unknown`, `config-attestation-invalid`, `config-attestation-mismatch`, `config-attestation-expired`, `config-digest-mismatch`, `tool-not-in-manifest`, `tool-not-registered`. Vérifications d'invocation : `task-not-active`, `dpop-proof-invalid`, `token-sender-mismatch`, `dpop-proof-replayed`, `task-token-invalid`, `agent-config-changed`. Un appel à un modèle hors de la configuration de l'agent est consigné avec la `policy_version` `model-checks@m7` : `model-not-in-configuration`. Les tentatives d'approbation refusées sont consignées avec la `policy_version` `approval-checks@m3` : `approval-payload-mismatch`, `approval-stale`, `approver-tier-insufficient`, `approver-is-principal`.
+Lorsque la passerelle refuse une requête avant l'exécution du point de décision de politique, elle consigne un événement `decision` avec la `policy_version` `issuer-checks@m1` et la vérification échouée dans `rules_fired` ([ADR 0001](docs/adr/0001-record-gateway-refusals-as-decision-events.md)). Les vérifications d'émission de jetons s'exécutent dans cet ordre : `mandate-schema-invalid`, `mandate-signer-unknown`, `mandate-signer-not-principal`, `delegation-not-issued-by-gateway`, `mandate-revoked`, `mandate-signature-invalid`, `argument-rule-invalid`, `approval-policy-unknown`, `mandate-not-yet-valid`, `mandate-expired`, `mandate-replayed`, `agent-not-registered`, `identity-adapter-not-enabled`, `workload-credential-invalid`, `dpop-proof-invalid`, `workload-key-mismatch`, `workload-credential-rebound`, `dpop-proof-replayed`, `agent-not-approved`, `workload-identity-mismatch`, `config-attestation-missing`, `config-attester-unknown`, `config-attestation-invalid`, `config-attestation-mismatch`, `config-attestation-expired`, `config-digest-mismatch`, `tool-not-in-manifest`, `tool-not-registered`, `principal-entitlement-exceeded`, `principal-limit-exceeded`. Vérifications d'invocation : `task-not-active`, `dpop-proof-invalid`, `token-sender-mismatch`, `dpop-proof-replayed`, `task-token-invalid`, `agent-config-changed`. Un appel à un modèle hors de la configuration de l'agent est consigné avec la `policy_version` `model-checks@m7` : `model-not-in-configuration`. Les tentatives d'approbation refusées sont consignées avec la `policy_version` `approval-checks@m3` : `approval-payload-mismatch`, `approval-stale`, `approver-tier-insufficient`, `approver-is-principal`.
 
 ## Développement
 

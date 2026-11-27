@@ -126,7 +126,11 @@ class Intake:
             config_attestation=sign_attestation(self.agent_id, digest, attester_key),
         )
         self.principal_key = generate_key()
-        self.admin.register_principal(PRINCIPAL["sub"], PRINCIPAL["idp"], public_jwk(self.principal_key))
+        # The program manager may grant the program's four tools, one decision per task.
+        entitlement = {"tools": sorted(TOOLS), "limits": {"max_calls": 10, "max_state_changes": 1}}
+        self.admin.register_principal(
+            PRINCIPAL["sub"], PRINCIPAL["idp"], public_jwk(self.principal_key), entitlement=entitlement
+        )
         print("Operator: register a program officer as approver (tier 3)")
         officer_key = generate_key()
         officer_sub = f"{OFFICER.split('@')[0]}-{uuid.uuid4().hex[:6]}@example.gc.ca"

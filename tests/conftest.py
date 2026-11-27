@@ -269,7 +269,9 @@ def world(tmp_path: Path) -> Iterator[World]:
     for tool_id, (audience, action) in TOOLS.items():
         admin.register_tool(tool_id, audience, action, f"{TOOL_HOST}/invoke/{tool_id}", **TOOL_METADATA[tool_id])
     principal_key = generate_key()
-    admin.register_principal(PRINCIPAL["sub"], PRINCIPAL["idp"], public_jwk(principal_key))
+    admin.register_principal(
+        PRINCIPAL["sub"], PRINCIPAL["idp"], public_jwk(principal_key), entitlement={"tools": sorted(TOOLS)}
+    )
     attester_key = generate_key()
     admin.register_attester("deploy-pipeline", public_jwk(attester_key))
     yield World(
