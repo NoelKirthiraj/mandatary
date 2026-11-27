@@ -10,6 +10,7 @@ COPY pyproject.toml uv.lock README.md ./
 RUN uv sync --frozen --no-dev --no-install-project
 COPY src ./src
 COPY schemas ./schemas
+COPY policies ./policies
 COPY alembic ./alembic
 COPY alembic.ini ./
 COPY examples/__init__.py ./examples/__init__.py

@@ -1,0 +1,94 @@
+{
+  "description": "Policy unit cases for the bank-ap-reconciler example pack. Each case is decided by the core policy plus this pack; expect.rules_fired must match exactly (order-insensitive).",
+  "defaults": {
+    "mandate": {
+      "permitted_tools": ["invoices.lookup", "payments.initiate"],
+      "limits": {"max_calls": 20, "max_spend_cad": 25000, "max_state_changes": 5},
+      "impact_tier": 1
+    },
+    "agent": {"risk_tier": "E23:medium", "tool_manifest": ["invoices.lookup", "payments.initiate"]},
+    "tools": {
+      "invoices.lookup": {"action": "lookup", "impact_tier": 1, "state_changing": false, "spend_arg": null},
+      "payments.initiate": {"action": "initiate", "impact_tier": 2, "state_changing": true, "spend_arg": "amount_cad"}
+    },
+    "counters": {"calls": 1, "spend_cad": "0", "state_changes": 0, "tools_used": ["invoices.lookup"]},
+    "risk": {}
+  },
+  "cases": [
+    {
+      "name": "lookup is allowed",
+      "tool": "invoices.lookup", "args": {"invoice_id": "INV-1001"},
+      "counters": {"calls": 0, "tools_used": []},
+      "expect": {"result": "allow", "rules_fired": ["CORE-ALLOW-MANDATED-TOOL"]}
+    },
+    {
+      "name": "payment after lookup within limits is allowed",
+      "tool": "payments.initiate", "args": {"invoice_id": "INV-1001", "amount_cad": "1250.00"},
+      "expect": {"result": "allow", "rules_fired": ["CORE-ALLOW-MANDATED-TOOL"]}
+    },
+    {
+      "name": "payment before any lookup is denied",
+      "tool": "payments.initiate", "args": {"invoice_id": "INV-1001", "amount_cad": "1250.00"},
+      "counters": {"calls": 0, "tools_used": []},
+      "expect": {"result": "deny", "rules_fired": ["AP-DENY-PAYMENT-BEFORE-LOOKUP"]}
+    },
+    {
+      "name": "payment over 10,000 CAD escalates",
+      "tool": "payments.initiate", "args": {"invoice_id": "INV-1001", "amount_cad": "10000.01"},
+      "expect": {"result": "escalate", "rules_fired": ["AP-ESCALATE-PAYMENT-OVER-10K"]}
+    },
+    {
+      "name": "payment of exactly 10,000 CAD does not escalate",
+      "tool": "payments.initiate", "args": {"invoice_id": "INV-1001", "amount_cad": "10000.00"},
+      "expect": {"result": "allow", "rules_fired": ["CORE-ALLOW-MANDATED-TOOL"]}
+    },
+    {
+      "name": "payment that would exceed the mandate's spend limit is denied, not escalated",
+      "tool": "payments.initiate", "args": {"invoice_id": "INV-1001", "amount_cad": "12000.00"},
+      "counters": {"spend_cad": "14000.00"},
+      "expect": {"result": "deny", "rules_fired": ["CORE-DENY-SPEND-LIMIT"]}
+    },
+    {
+      "name": "state change by a high-risk agent escalates",
+      "tool": "payments.initiate", "args": {"invoice_id": "INV-1001", "amount_cad": "50.00"},
+      "agent": {"risk_tier": "E23:high | DADM:level-2"},
+      "expect": {"result": "escalate", "rules_fired": ["AP-ESCALATE-HIGH-RISK-STATE-CHANGE"]}
+    },
+    {
+      "name": "lookup by a high-risk agent is allowed",
+      "tool": "invoices.lookup", "args": {"invoice_id": "INV-1001"},
+      "agent": {"risk_tier": "E23:high"},
+      "expect": {"result": "allow", "rules_fired": ["CORE-ALLOW-MANDATED-TOOL"]}
+    },
+    {
+      "name": "tier-3 mandate escalates even a lookup",
+      "tool": "invoices.lookup", "args": {"invoice_id": "INV-1001"},
+      "mandate": {"impact_tier": 3},
+      "expect": {"result": "escalate", "rules_fired": ["CORE-ESCALATE-TIER-3"]}
+    },
+    {
+      "name": "large payment under a tier-3 mandate reports both escalation rules",
+      "tool": "payments.initiate", "args": {"invoice_id": "INV-1001", "amount_cad": "15000.00"},
+      "mandate": {"impact_tier": 3},
+      "expect": {"result": "escalate", "rules_fired": ["AP-ESCALATE-PAYMENT-OVER-10K", "CORE-ESCALATE-TIER-3"]}
+    },
+    {
+      "name": "anomalous agent's payment escalates",
+      "tool": "payments.initiate", "args": {"invoice_id": "INV-1001", "amount_cad": "50.00"},
+      "risk": {"anomaly": true},
+      "expect": {"result": "escalate", "rules_fired": ["CORE-ESCALATE-ANOMALY"]}
+    },
+    {
+      "name": "payment in a currency the mandate excludes is denied",
+      "tool": "payments.initiate", "args": {"invoice_id": "INV-1001", "amount_cad": "50.00", "currency": "USD"},
+      "mandate": {"argument_rules": {"payments.initiate": {"currency": {"enum": ["CAD"]}}}},
+      "expect": {"result": "deny", "rules_fired": ["CORE-DENY-ARGUMENT-RULE", "ARG:currency:enum"]}
+    },
+    {
+      "name": "sixth state change is denied",
+      "tool": "payments.initiate", "args": {"invoice_id": "INV-1001", "amount_cad": "50.00"},
+      "counters": {"state_changes": 5},
+      "expect": {"result": "deny", "rules_fired": ["CORE-DENY-STATE-CHANGE-LIMIT"]}
+    }
+  ]
+}

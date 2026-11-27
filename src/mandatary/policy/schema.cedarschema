@@ -1,0 +1,73 @@
+// Copyright 2026 Noel Kirthiraj
+// SPDX-License-Identifier: Apache-2.0
+//
+// Cedar schema for the context the policy decision point builds for each invocation.
+// Every policy in core and in every pack is validated against it when loaded.
+// Amounts are Cedar decimals in Canadian dollars.
+
+entity Agent;
+entity Tool;
+
+type Limits = {
+  max_calls?: Long,
+  max_spend_cad?: decimal,
+  max_state_changes?: Long,
+};
+
+type Context = {
+  // From the signed mandate.
+  mandate: {
+    mandate_id: String,
+    permitted_tools: Set<String>,
+    impact_tier: Long,
+    limits: Limits,
+  },
+  // From the agent's registry record.
+  agent: {
+    agent_id: String,
+    tool_manifest: Set<String>,
+    risk_tier: String,
+  },
+  // The call, with the tool's registry attributes.
+  invocation: {
+    tool: String,
+    action: String,
+    impact_tier: Long,
+    state_changing: Bool,
+    spends: Bool,
+    amount_valid: Bool,
+    amount_cad: decimal,
+  },
+  // What this task has already been allowed to do.
+  counters: {
+    calls: Long,
+    spend_cad: decimal,
+    state_changes: Long,
+    tools_used: Set<String>,
+  },
+  // The counters as they would stand if this call were allowed.
+  projected: {
+    calls: Long,
+    spend_cad: decimal,
+    state_changes: Long,
+  },
+  // The mandate's argument rules for this tool, evaluated against the arguments.
+  argument_rules: {
+    satisfied: Bool,
+    violations: Set<String>,
+  },
+  // The higher of the mandate's impact tier and the tool's.
+  effective_tier: Long,
+  // Risk signals. Model-derived signals arrive here as inputs; only policies decide.
+  risk: {
+    anomaly?: Bool,
+  },
+};
+
+// "invoke" decides allow or deny. "require_approval" is asked only of a call that would be
+// allowed: if any policy permits it, the decision is escalate.
+action invoke, require_approval appliesTo {
+  principal: Agent,
+  resource: Tool,
+  context: Context,
+};

@@ -18,6 +18,7 @@ from __future__ import annotations
 import secrets
 from collections.abc import Iterator
 from dataclasses import dataclass
+from decimal import Decimal
 from typing import Annotated, Any
 
 import httpx2 as httpx
@@ -26,12 +27,22 @@ from fastapi.responses import JSONResponse
 from joserfc.jwk import ECKey
 from pydantic import BaseModel, Field
 from sqlalchemy import Engine
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
 from mandatary import __version__, evidence
-from mandatary.canonical import digest_of
+from mandatary.canonical import digest_of, utc_now
 from mandatary.config import Settings
-from mandatary.db import AgentRow, Base, MandateRow, TaskRow, ToolRow, make_engine, make_sessionmaker
+from mandatary.db import (
+    AgentRow,
+    Base,
+    MandateRow,
+    PolicyVersionRow,
+    TaskRow,
+    ToolRow,
+    make_engine,
+    make_sessionmaker,
+)
 from mandatary.dpop import DPoPError, verify_proof
 from mandatary.identity import IdentityAdapter
 from mandatary.identity.dev import DevIdentityAdapter
@@ -44,7 +55,7 @@ from mandatary.issuer import (
     verify_task_token,
 )
 from mandatary.keys import load_admin_token, load_signing_key, public_jwk, thumbprint
-from mandatary.policy import Invocation, Policy, builtin_policy, decide
+from mandatary.policy import Counters, Invocation, Policy, decide, parse_amount, resolve_pack
 from mandatary.registry import RegistryError, enrol_agent, register_principal_key, register_tool
 
 
@@ -108,6 +119,9 @@ class ToolRegistration(BaseModel):
     audience: str
     action: str
     endpoint: str
+    impact_tier: int = Field(default=1, ge=1, le=4, strict=True)
+    state_changing: bool = False
+    spend_arg: str | None = Field(default=None, min_length=1)
 
 
 class PrincipalRegistration(BaseModel):
@@ -137,13 +151,15 @@ def create_app(
     if settings.identity_adapter != "dev":
         raise ValueError(f"identity adapter {settings.identity_adapter!r} arrives with milestone 5")
     dev_identity = DevIdentityAdapter.from_dir(settings.dev_key_dir)
+    policy = resolve_pack(settings.policy_pack)
+    _record_policy_version(make_sessionmaker(engine), policy)
     state = GatewayState(
         settings=settings,
         sessions=make_sessionmaker(engine),
         signing_key=load_signing_key(settings.signing_key, settings.dev_key_dir),
         admin_token=load_admin_token(settings.admin_token, settings.dev_key_dir),
         identity=dev_identity,
-        policy=builtin_policy(),
+        policy=policy,
         tool_client=tool_client or httpx.Client(timeout=settings.tool_timeout_seconds),
     )
     app = FastAPI(title="Mandatary gateway", version=__version__)
@@ -182,7 +198,16 @@ def create_app(
     @app.post("/v1/tools", status_code=201)
     def post_tool(body: ToolRegistration, session: DB, _: Admin) -> dict[str, Any]:
         try:
-            register_tool(session, body.tool_id, body.audience, body.action, body.endpoint)
+            register_tool(
+                session,
+                body.tool_id,
+                body.audience,
+                body.action,
+                body.endpoint,
+                impact_tier=body.impact_tier,
+                state_changing=body.state_changing,
+                spend_arg=body.spend_arg,
+            )
         except RegistryError as exc:
             raise _error(exc.status, exc.rule, str(exc)) from exc
         return body.model_dump()
@@ -269,7 +294,9 @@ def create_app(
             session.commit()
             return _error(status, rule, message, corr_id)
 
-        task = session.get(TaskRow, corr_id)
+        # Lock the task row: limit counters are read, decided on and updated in one transaction,
+        # so concurrent calls cannot both spend the same remaining budget.
+        task = session.get(TaskRow, corr_id, with_for_update=True)
         if task is None or task.token_jti != claims["jti"] or task.state != "active":
             raise refuse(401, "task-not-active", "the task for this token is not active")
         try:
@@ -286,23 +313,44 @@ def create_app(
             raise refuse(403, "agent-config-changed", "agent registration changed since the token was issued")
 
         tool = session.get(ToolRow, body.tool)
-        invocation = Invocation(tool=body.tool, action=tool.action if tool else "unknown", args=body.args)
+        # An unregistered tool is never in a mandate; the conservative attributes only matter if it were.
+        invocation = Invocation(
+            tool=body.tool,
+            action=tool.action if tool else "unknown",
+            args=body.args,
+            impact_tier=tool.impact_tier if tool else 4,
+            state_changing=tool.state_changing if tool else True,
+            spend_arg=tool.spend_arg if tool else None,
+        )
         args_digest = digest_of(body.args)
         action_record = {"tool": body.tool, "args_digest": args_digest, "args_redacted": redact(body.args)}
-        decision = decide(mandate_row.mandate, agent.record, invocation, {"calls": task.calls}, {}, state.policy)
+        counters = Counters(
+            calls=task.calls,
+            spend_cad=Decimal(task.spend_cents) / 100,
+            state_changes=task.state_changes,
+            tools_used=frozenset(task.tools_used),
+        )
+        decision = decide(mandate_row.mandate, agent.record, invocation, counters, {}, state.policy)
         # Evidence before effect (invariant 3): the call, the decision and, on allow, the exchange
         # are committed before the tool is contacted or the agent hears the outcome.
         evidence.append(session, corr_id, "tool_call", agent_id, **common, action=action_record)
         evidence.append(
             session, corr_id, "decision", agent_id, **common, action=action_record, decision=decision.as_evidence()
         )
-        task.calls += 1
         if decision.result != "allow" or tool is None:
+            # Denied and escalated calls consume no limit.
             session.commit()
-            return JSONResponse(
-                status_code=403,
-                content={"corr_id": corr_id, "decision": decision.as_evidence()},
-            )
+            content: dict[str, Any] = {"corr_id": corr_id, "decision": decision.as_evidence()}
+            if decision.result == "escalate":
+                content["message"] = "human approval required; the approval service arrives with milestone 3"
+            return JSONResponse(status_code=403, content=content)
+        task.calls += 1
+        if invocation.state_changing:
+            task.state_changes += 1
+        if invocation.spend_arg is not None:
+            amount = parse_amount(body.args.get(invocation.spend_arg))
+            task.spend_cents += int((amount or Decimal(0)) * 100)
+        task.tools_used = sorted({*task.tools_used, body.tool})
         tool_token, _ = mint_tool_token(
             state.signing_key, settings, claims, audience=tool.audience, action=tool.action, args_digest=args_digest
         )
@@ -317,6 +365,13 @@ def create_app(
             content={"corr_id": corr_id, "decision": decision.as_evidence(), "tool_status": status, "result": payload},
         )
 
+    @app.get("/v1/policies/{version}")
+    def get_policy(version: str, session: DB, _: Admin) -> dict[str, Any]:
+        row = session.get(PolicyVersionRow, version)
+        if row is None:
+            raise _error(404, "policy-version-unknown", version)
+        return {"version": row.version, "name": row.name, "files": dict(row.files)}
+
     @app.get("/v1/evidence/{corr_id}")
     def get_evidence(corr_id: str, session: DB, _: Admin) -> dict[str, Any]:
         events = evidence.events_for(session, corr_id)
@@ -325,6 +380,21 @@ def create_app(
         return {"corr_id": corr_id, "events": events}
 
     return app
+
+
+def _record_policy_version(sessions: sessionmaker[Any], policy: Policy) -> None:
+    """Store the policy text under its version before any decision can cite it."""
+    with sessions() as session:
+        if session.get(PolicyVersionRow, policy.version) is None:
+            session.add(
+                PolicyVersionRow(
+                    version=policy.version, name=policy.name, files=policy.files, first_loaded_at=utc_now()
+                )
+            )
+            try:
+                session.commit()
+            except IntegrityError:
+                session.rollback()  # another gateway process recorded it first
 
 
 def _call_tool(client: httpx.Client, tool: ToolRow, tool_token: str, args: dict[str, Any]) -> tuple[str, Any]:

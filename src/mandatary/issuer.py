@@ -34,6 +34,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from mandatary import evidence, schemas
+from mandatary.argument_rules import ArgumentRuleError, validate_rules
 from mandatary.canonical import parse_time, utc_now
 from mandatary.config import Settings
 from mandatary.db import AgentRow, MandateRow, PrincipalKeyRow, TaskRow, ToolRow
@@ -159,6 +160,10 @@ def _issue(
         verify_mandate_signature(mandate, import_key(signer.jwk))
     except MandateSignatureError as exc:
         raise _Refusal("mandate-signature-invalid", str(exc)) from exc
+    try:
+        validate_rules(mandate.get("argument_rules", {}))
+    except ArgumentRuleError as exc:
+        raise _Refusal("argument-rule-invalid", str(exc)) from exc
     now = utc_now()
     _check(parse_time(mandate["not_before"]) <= now, "mandate-not-yet-valid", "mandate not_before is in the future")
     expires = parse_time(mandate["expires"])

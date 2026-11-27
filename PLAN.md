@@ -7,7 +7,7 @@ Specification: docs/whitepaper.md. Standing instructions: CLAUDE.md.
 | # | Milestone | Status | Notes |
 | --- | --- | --- | --- |
 | 1 | Walking skeleton | done (2026-11-27) | Demo and integration tests pass against Compose on Postgres 16; 53 unit tests; mypy strict. Tool tokens are already minted per call (exchange endpoint and DPoP replay cache in M4). ADR 0001. |
-| 2 | Policy and limits | not started | |
+| 2 | Policy and limits | done (2026-11-27) | Core policy plus policies/bank-ap-reconciler, validated against a Cedar schema; two-step decision (invoke, then require_approval); argument rules evaluated in the pure decide; counters locked per decision (concurrency test on Postgres); policy versions stored and served. Escalate returns 403 until M3. |
 | 3 | Human sign-off | not started | |
 | 4 | Exchange and delegation | not started | |
 | 5 | Identity federation | not started | |

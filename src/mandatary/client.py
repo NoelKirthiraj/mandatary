@@ -112,8 +112,26 @@ class AdminClient:
     def enrol_agent(self, record: dict[str, Any]) -> dict[str, Any]:
         return dict(self._request("POST", "/v1/agents", 201, record))
 
-    def register_tool(self, tool_id: str, audience: str, action: str, endpoint: str) -> None:
-        body = {"tool_id": tool_id, "audience": audience, "action": action, "endpoint": endpoint}
+    def register_tool(
+        self,
+        tool_id: str,
+        audience: str,
+        action: str,
+        endpoint: str,
+        *,
+        impact_tier: int = 1,
+        state_changing: bool = False,
+        spend_arg: str | None = None,
+    ) -> None:
+        body = {
+            "tool_id": tool_id,
+            "audience": audience,
+            "action": action,
+            "endpoint": endpoint,
+            "impact_tier": impact_tier,
+            "state_changing": state_changing,
+            "spend_arg": spend_arg,
+        }
         self._request("POST", "/v1/tools", 201, body)
 
     def register_principal(self, sub: str, idp: str, jwk: dict[str, Any]) -> str:

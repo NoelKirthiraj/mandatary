@@ -21,6 +21,7 @@ from __future__ import annotations
 import os
 import subprocess
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from typing import Any
 
@@ -37,9 +38,17 @@ from mandatary.registry import config_digest
 pytestmark = pytest.mark.integration
 
 URL = os.environ.get("MANDATARY_URL", "")
-TOOLS = {
-    "invoices.lookup": ("https://tools.mandatary.dev/invoices", "lookup"),
-    "payments.initiate": ("https://tools.mandatary.dev/payments", "initiate"),
+TOOLS: dict[str, tuple[str, str, dict[str, Any]]] = {
+    "invoices.lookup": (
+        "https://tools.mandatary.dev/invoices",
+        "lookup",
+        {"impact_tier": 1, "state_changing": False, "spend_arg": None},
+    ),
+    "payments.initiate": (
+        "https://tools.mandatary.dev/payments",
+        "initiate",
+        {"impact_tier": 2, "state_changing": True, "spend_arg": "amount_cad"},
+    ),
 }
 
 
@@ -56,16 +65,16 @@ def admin() -> AdminClient:
         or compose("exec", "-T", "gateway", "cat", "/var/lib/mandatary/admin-token").stdout.strip()
     )
     client = AdminClient(URL, token)
-    for tool_id, (audience, action) in TOOLS.items():
+    for tool_id, (audience, action, metadata) in TOOLS.items():
         try:
-            client.register_tool(tool_id, audience, action, f"http://tools:8081/invoke/{tool_id}")
+            client.register_tool(tool_id, audience, action, f"http://tools:8081/invoke/{tool_id}", **metadata)
         except GatewayError as exc:
             if exc.status != 409:
                 raise
     return client
 
 
-def start_task(admin: AdminClient, permitted: list[str]) -> AgentClient:
+def start_task(admin: AdminClient, permitted: list[str], limits: dict[str, Any] | None = None) -> AgentClient:
     agent_id = f"spiffe://dev.mandatary/agent/it-{uuid.uuid4().hex[:8]}"
     config: dict[str, Any] = {
         "system_prompt_digest": "sha256:" + "b" * 64,
@@ -98,7 +107,7 @@ def start_task(admin: AdminClient, permitted: list[str]) -> AgentClient:
             "parent_mandate_id": None,
             "outcome": "Integration test",
             "permitted_tools": permitted,
-            "limits": {},
+            "limits": limits or {},
             "impact_tier": 1,
             "approval_policy_ref": "approval/default",
             "not_before": isoformat(now - timedelta(seconds=30)),
@@ -118,7 +127,7 @@ def test_walking_skeleton_end_to_end(admin: AdminClient, capsys: pytest.CaptureF
     assert body["result"]["data"]["invoice_id"] == "INV-1001"
     status, body = agent.invoke("payments.initiate", {"invoice_id": "INV-1001"})
     assert status == 403
-    assert body["decision"]["rules_fired"] == ["M1-DENY-TOOL-NOT-IN-MANDATE"]
+    assert "CORE-DENY-TOOL-NOT-IN-MANDATE" in body["decision"]["rules_fired"]
 
     assert agent.corr_id is not None
     events = admin.evidence(agent.corr_id)
@@ -138,3 +147,21 @@ def test_evidence_table_refuses_update_and_delete(admin: AdminClient) -> None:
         assert "append-only" in result.stderr
     assert agent.corr_id is not None
     assert verify_chain(admin.evidence(agent.corr_id)).ok
+
+
+def test_concurrent_payments_never_exceed_the_spend_limit(admin: AdminClient) -> None:
+    agent = start_task(admin, sorted(TOOLS), limits={"max_spend_cad": 1000})
+    assert agent.invoke("invoices.lookup", {"invoice_id": "INV-1001"})[0] == 200
+
+    def pay(_: int) -> int:
+        return agent.invoke("payments.initiate", {"invoice_id": "INV-1001", "amount_cad": "200.00"})[0]
+
+    with ThreadPoolExecutor(max_workers=10) as pool:
+        statuses = list(pool.map(pay, range(10)))
+
+    assert sorted(statuses) == [200] * 5 + [403] * 5
+    assert agent.corr_id is not None
+    events = admin.evidence(agent.corr_id)
+    assert verify_chain(events).ok
+    allowed = [e for e in events if e["type"] == "decision" and e["decision"]["result"] == "allow"]
+    assert len(allowed) == 1 + 5

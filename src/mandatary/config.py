@@ -36,6 +36,8 @@ class Settings(BaseSettings):
     # Bearer token for registry and evidence administration. When unset, the dev adapter generates one.
     admin_token: str | None = None
     identity_adapter: str = "dev"
+    # Policy pack: a directory path, or a name under policies/ (MANDATARY_POLICY_DIR). "core" alone is allowed.
+    policy_pack: str = "bank-ap-reconciler"
     task_token_ttl_seconds: int = 900
     tool_token_ttl_seconds: int = 30
     dpop_max_age_seconds: int = 60

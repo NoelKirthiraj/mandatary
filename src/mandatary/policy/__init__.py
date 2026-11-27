@@ -14,42 +14,80 @@
 """Policy decision point (whitepaper 5.3, 7.4; invariant 2).
 
 :func:`decide` is a pure function of (mandate, agent record, invocation, limit counters,
-risk signals, policy). It performs no I/O and reads no clock. Risk signals, including any
-derived from a model, enter only as Cedar context attributes; a policy may consult them,
-but they cannot produce a decision on their own.
+risk signals, policy). It performs no I/O and reads no clock. It evaluates in two steps:
+
+1. Cedar action ``invoke``: any forbid denies; otherwise a permit allows.
+2. Only if allowed, Cedar action ``require_approval``: any permit turns the result into
+   ``escalate``. Deny therefore always outranks escalate.
+
+Argument rules and amounts are evaluated here, in Python, and handed to Cedar as context,
+because Cedar cannot iterate over rules supplied by a mandate. Risk signals, including any a
+model derives, reach Cedar only as attributes a policy may consult.
+
+A policy pack is a directory of ``.cedar`` files. Every pack includes the core policy and is
+validated against the Cedar schema. Its version is ``<name>@<digest>`` over every file.
 """
 
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import dataclass, field
+from decimal import Decimal
 from importlib import resources
+from pathlib import Path
 from typing import Any, Literal
 
 import cedarpy
 
-from mandatary.canonical import sha256_digest
+from mandatary.argument_rules import as_decimal
+from mandatary.argument_rules import evaluate as evaluate_argument_rules
+from mandatary.canonical import digest_of
 
 Result = Literal["allow", "deny", "escalate"]
 EVALUATION_ERROR_RULE = "policy-evaluation-error"
 DEFAULT_DENY_RULE = "default-deny"
+CORE_FILES = ("core.cedar", "schema.cedarschema")
+ARGUMENT_RULE_ID = "CORE-DENY-ARGUMENT-RULE"
+# Cedar decimals hold four fractional digits and about 9.2e14; amounts beyond this are invalid.
+MAX_AMOUNT = Decimal("900000000000000")
+
+
+class PolicyLoadError(ValueError):
+    """A policy pack could not be loaded: unreadable, unannotated, duplicated or schema-invalid."""
 
 
 @dataclass(frozen=True)
 class Policy:
-    """An immutable, versioned policy set. ``version`` is ``<name>@<digest prefix>``."""
+    """An immutable, versioned policy set: core plus one pack."""
 
     name: str
-    text: str
     version: str
+    files: dict[str, str] = field(compare=False)
     policy_set: Any = field(repr=False, compare=False)
+    schema: Any = field(repr=False, compare=False)
 
 
 @dataclass(frozen=True)
 class Invocation:
+    """One call, with the attributes the tool registry holds for the tool."""
+
     tool: str
     action: str
     args: dict[str, Any]
+    impact_tier: int = 1
+    state_changing: bool = False
+    spend_arg: str | None = None
+
+
+@dataclass(frozen=True)
+class Counters:
+    """What the task has already been allowed to do."""
+
+    calls: int = 0
+    spend_cad: Decimal = Decimal(0)
+    state_changes: int = 0
+    tools_used: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -68,65 +106,208 @@ class Decision:
         }
 
 
-def load_policy(name: str, text: str) -> Policy:
-    """Parse Cedar text into a policy set whose policy ids are their ``@id`` annotations."""
-    parsed = json.loads(cedarpy.policies_to_json_str(text))
+def parse_amount(value: Any) -> Decimal | None:
+    """A spend amount in CAD: a non-negative integer or decimal string with at most two places."""
+    amount = as_decimal(value)
+    if amount is None or amount < 0 or amount > MAX_AMOUNT:
+        return None
+    exponent = amount.as_tuple().exponent
+    if not isinstance(exponent, int) or exponent < -2:
+        return None
+    return amount
+
+
+# Loading
+
+
+def _core_files() -> dict[str, str]:
+    package = resources.files("mandatary.policy")
+    return {name: package.joinpath(name).read_text("utf-8") for name in CORE_FILES}
+
+
+def _build(name: str, files: dict[str, str]) -> Policy:
+    schema_text = files["schema.cedarschema"]
+    texts = [files[n] for n in sorted(files) if n.endswith(".cedar") and n != "core.cedar"]
+    policy_text = "\n".join([files["core.cedar"], *texts])
+    try:
+        parsed = json.loads(cedarpy.policies_to_json_str(policy_text))
+    except (ValueError, RuntimeError) as exc:
+        raise PolicyLoadError(f"{name}: Cedar parse error: {exc}") from exc
     renamed: dict[str, Any] = {}
-    for positional_id, body in parsed["staticPolicies"].items():
+    positional: dict[str, str] = {}
+    for position, body in parsed["staticPolicies"].items():
         rule_id = body.get("annotations", {}).get("id")
         if not rule_id:
-            raise ValueError(f"policy {positional_id} in {name} has no @id annotation")
+            raise PolicyLoadError(f"{name}: every policy needs an @id annotation ({position} has none)")
         if rule_id in renamed:
-            raise ValueError(f"duplicate @id {rule_id} in {name}")
+            raise PolicyLoadError(f"{name}: duplicate @id {rule_id}")
         renamed[rule_id] = body
+        positional[position] = rule_id
+    validation = cedarpy.validate_policies(policy_text, schema_text)
+    if not validation.validation_passed:
+        problems = [str(e) for e in validation.errors]
+        for position, rule_id in positional.items():
+            problems = [p.replace(f"`{position}`", f"`{rule_id}`") for p in problems]
+        raise PolicyLoadError(f"{name}: policies do not validate against the Cedar schema: {problems}")
     parsed["staticPolicies"] = renamed
-    version = f"{name}@{sha256_digest(text.encode('utf-8'))[7:19]}"
-    return Policy(name=name, text=text, version=version, policy_set=cedarpy.PolicySet.from_json_str(json.dumps(parsed)))
+    version = f"{name}@{digest_of(files)[7:19]}"
+    return Policy(
+        name=name,
+        version=version,
+        files=dict(files),
+        policy_set=cedarpy.PolicySet.from_json_str(json.dumps(parsed)),
+        schema=cedarpy.Schema.from_str(schema_text),
+    )
 
 
-def builtin_policy(name: str = "m1-baseline") -> Policy:
-    text = resources.files("mandatary.policy").joinpath(f"policies/{name}.cedar").read_text("utf-8")
-    return load_policy(name, text)
+def core_policy() -> Policy:
+    """The core policy alone, named ``core``."""
+    return _build("core", _core_files())
 
 
-def _entity_uid(kind: str, ident: str) -> str:
+def load_pack(directory: Path) -> Policy:
+    """Load the pack in ``directory`` (its ``*.cedar`` files) on top of the core policy."""
+    directory = Path(directory)
+    if not directory.is_dir():
+        raise PolicyLoadError(f"policy pack {directory} is not a directory")
+    files = _core_files()
+    for path in sorted(directory.glob("*.cedar")):
+        if path.name in files:
+            raise PolicyLoadError(f"{directory.name}: {path.name} would shadow a core file")
+        files[path.name] = path.read_text("utf-8")
+    return _build(directory.name, files)
+
+
+def policies_dir() -> Path:
+    """The repository's ``policies/`` directory (or ``MANDATARY_POLICY_DIR``)."""
+    override = os.environ.get("MANDATARY_POLICY_DIR")
+    if override:
+        return Path(override)
+    for parent in Path(__file__).resolve().parents:
+        candidate = parent / "policies"
+        if candidate.is_dir() and any(candidate.glob("*/*.cedar")):
+            return candidate
+    raise PolicyLoadError("policies/ directory not found; set MANDATARY_POLICY_DIR")
+
+
+def resolve_pack(name_or_path: str) -> Policy:
+    """Load a pack by directory path, or by name under :func:`policies_dir`."""
+    if name_or_path == "core":
+        return core_policy()
+    path = Path(name_or_path)
+    return load_pack(path if path.is_dir() else policies_dir() / name_or_path)
+
+
+# Deciding
+
+
+def _decimal(value: Decimal) -> dict[str, Any]:
+    return {"__extn": {"fn": "decimal", "arg": f"{value:.4f}"}}
+
+
+def _uid(kind: str, ident: str) -> str:
     return f"{kind}::{json.dumps(ident)}"
 
 
-def decide(
+def _context(
     mandate: dict[str, Any],
     agent_record: dict[str, Any],
     invocation: Invocation,
-    counters: dict[str, int | float],
+    counters: Counters,
     risk_signals: dict[str, Any],
-    policy: Policy,
-) -> Decision:
-    """Evaluate one invocation. Pure and deterministic; see the module docstring."""
-    context = {
+    violations: list[str],
+) -> dict[str, Any]:
+    spends = invocation.spend_arg is not None
+    amount = parse_amount(invocation.args.get(invocation.spend_arg)) if invocation.spend_arg else Decimal(0)
+    charged = amount if amount is not None else Decimal(0)
+    limits_in = mandate.get("limits") or {}
+    limits: dict[str, Any] = {}
+    if "max_calls" in limits_in:
+        limits["max_calls"] = int(limits_in["max_calls"])
+    if "max_spend_cad" in limits_in:
+        limits["max_spend_cad"] = _decimal(Decimal(str(limits_in["max_spend_cad"])))
+    if "max_state_changes" in limits_in:
+        limits["max_state_changes"] = int(limits_in["max_state_changes"])
+    risk: dict[str, Any] = {}
+    if isinstance(risk_signals.get("anomaly"), bool):
+        risk["anomaly"] = risk_signals["anomaly"]
+    return {
         "mandate": {
             "mandate_id": mandate["mandate_id"],
             "permitted_tools": list(mandate["permitted_tools"]),
-            "impact_tier": mandate["impact_tier"],
+            "impact_tier": int(mandate["impact_tier"]),
+            "limits": limits,
         },
         "agent": {
             "agent_id": agent_record["agent_id"],
             "tool_manifest": list(agent_record["config"]["tool_manifest"]),
             "risk_tier": agent_record["risk_tier"],
         },
-        "invocation": {"tool": invocation.tool, "action": invocation.action},
-        "counters": {k: int(v) for k, v in counters.items()},
-        "risk": risk_signals,
+        "invocation": {
+            "tool": invocation.tool,
+            "action": invocation.action,
+            "impact_tier": invocation.impact_tier,
+            "state_changing": invocation.state_changing,
+            "spends": spends,
+            "amount_valid": amount is not None,
+            "amount_cad": _decimal(charged),
+        },
+        "counters": {
+            "calls": counters.calls,
+            "spend_cad": _decimal(counters.spend_cad),
+            "state_changes": counters.state_changes,
+            "tools_used": sorted(counters.tools_used),
+        },
+        "projected": {
+            "calls": counters.calls + 1,
+            "spend_cad": _decimal(min(counters.spend_cad + charged, MAX_AMOUNT)),
+            "state_changes": counters.state_changes + (1 if invocation.state_changing else 0),
+        },
+        "argument_rules": {"satisfied": not violations, "violations": violations},
+        "effective_tier": max(int(mandate["impact_tier"]), invocation.impact_tier),
+        "risk": risk,
     }
+
+
+def _evaluate(policy: Policy, action: str, principal: str, resource: str, context: dict[str, Any]) -> Any:
     request = {
-        "principal": _entity_uid("Agent", agent_record["agent_id"]),
-        "action": _entity_uid("Action", "invoke"),
-        "resource": _entity_uid("Tool", invocation.tool),
+        "principal": _uid("Agent", principal),
+        "action": _uid("Action", action),
+        "resource": _uid("Tool", resource),
         "context": context,
     }
-    outcome = cedarpy.is_authorized(request, policy.policy_set, [])
-    if outcome.diagnostics.errors:
-        return Decision("deny", (EVALUATION_ERROR_RULE,), policy.version, risk_signals)
-    reasons = tuple(sorted(outcome.diagnostics.reasons))
-    if outcome.decision == cedarpy.Decision.Allow:
-        return Decision("allow", reasons, policy.version, risk_signals)
-    return Decision("deny", reasons or (DEFAULT_DENY_RULE,), policy.version, risk_signals)
+    return cedarpy.is_authorized(request, policy.policy_set, [], schema=policy.schema)
+
+
+def decide(
+    mandate: dict[str, Any],
+    agent_record: dict[str, Any],
+    invocation: Invocation,
+    counters: Counters,
+    risk_signals: dict[str, Any],
+    policy: Policy,
+) -> Decision:
+    """Evaluate one invocation. Pure and deterministic; see the module docstring."""
+    rules = (mandate.get("argument_rules") or {}).get(invocation.tool, {})
+    violations = evaluate_argument_rules(rules, invocation.args)
+    context = _context(mandate, agent_record, invocation, counters, risk_signals, violations)
+    agent_id = agent_record["agent_id"]
+
+    def decision(result: Result, rules_fired: tuple[str, ...]) -> Decision:
+        return Decision(result, rules_fired, policy.version, risk_signals)
+
+    invoke = _evaluate(policy, "invoke", agent_id, invocation.tool, context)
+    if invoke.diagnostics.errors:
+        return decision("deny", (EVALUATION_ERROR_RULE,))
+    reasons = tuple(sorted(invoke.diagnostics.reasons))
+    if invoke.decision != cedarpy.Decision.Allow:
+        if not reasons:
+            return decision("deny", (DEFAULT_DENY_RULE,))
+        detail = tuple(violations) if ARGUMENT_RULE_ID in reasons else ()
+        return decision("deny", reasons + detail)
+    approval = _evaluate(policy, "require_approval", agent_id, invocation.tool, context)
+    if approval.diagnostics.errors:
+        return decision("deny", (EVALUATION_ERROR_RULE,))
+    if approval.decision == cedarpy.Decision.Allow:
+        return decision("escalate", tuple(sorted(approval.diagnostics.reasons)))
+    return decision("allow", reasons)

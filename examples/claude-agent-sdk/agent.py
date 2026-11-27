@@ -38,6 +38,7 @@ import subprocess
 import sys
 import uuid
 from datetime import timedelta
+from pathlib import Path
 from typing import Any
 
 from claude_agent_sdk import (
@@ -52,12 +53,17 @@ from claude_agent_sdk import (
     tool,
 )
 
-from mandatary import mandate as mandate_mod
-from mandatary.canonical import isoformat, sha256_digest, utc_now
-from mandatary.client import AdminClient, AgentClient
-from mandatary.evidence import verify_chain
-from mandatary.keys import generate_key, public_jwk
-from mandatary.registry import config_digest
+# The demo tools' registry attributes live beside them in examples/demo_tools; make the repository
+# root importable when this file is run directly.
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from examples.demo_tools.app import TOOL_ATTRIBUTES, TOOLS  # noqa: E402
+from mandatary import mandate as mandate_mod  # noqa: E402
+from mandatary.canonical import isoformat, sha256_digest, utc_now  # noqa: E402
+from mandatary.client import AdminClient, AgentClient, GatewayError  # noqa: E402
+from mandatary.evidence import verify_chain  # noqa: E402
+from mandatary.keys import generate_key, public_jwk  # noqa: E402
+from mandatary.registry import config_digest  # noqa: E402
 
 MODEL = "claude-opus-5-5"
 SYSTEM_PROMPT = (
@@ -150,6 +156,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--gateway", default=os.environ.get("MANDATARY_ISSUER", "http://localhost:8080"))
     parser.add_argument("--admin-token")
+    parser.add_argument("--tools-url", default="http://tools:8081", help="demo tools as the gateway reaches them")
     parser.add_argument("--mode", choices=["auto", "live", "scripted"], default="auto")
     args = parser.parse_args()
     mode = args.mode if args.mode != "auto" else ("live" if os.environ.get("ANTHROPIC_API_KEY") else "scripted")
@@ -168,7 +175,15 @@ def main() -> int:
         "routing_policy_version": "none",
     }
 
-    print("Operator: enrol the agent and provision its workload credential")
+    print("Operator: register the demo tools, enrol the agent and provision its workload credential")
+    for tool_id, (audience, action) in TOOLS.items():
+        try:
+            admin.register_tool(
+                tool_id, audience, action, f"{args.tools_url}/invoke/{tool_id}", **TOOL_ATTRIBUTES[tool_id]
+            )
+        except GatewayError as exc:
+            if exc.status != 409:  # already registered
+                raise
     admin.enrol_agent(
         {
             "agent_id": agent_id,

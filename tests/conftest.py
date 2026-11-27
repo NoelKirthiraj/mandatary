@@ -28,7 +28,7 @@ from fastapi.testclient import TestClient
 from joserfc.jwk import ECKey
 from sqlalchemy import Engine
 
-from examples.demo_tools.app import TOOLS
+from examples.demo_tools.app import TOOL_ATTRIBUTES, TOOLS
 from examples.demo_tools.app import create_app as create_tools_app
 from mandatary import mandate as mandate_mod
 from mandatary.canonical import isoformat, utc_now
@@ -43,6 +43,7 @@ from mandatary.registry import config_digest
 ISSUER = "http://testserver"
 TOOL_HOST = "http://tools.test"
 AGENT_ID = "spiffe://dev.mandatary/agent/ap-reconciler"
+TOOL_METADATA = TOOL_ATTRIBUTES
 PRINCIPAL = {"sub": "controller@example.ca", "idp": "https://idp.example.ca", "auth_level": "phishing-resistant"}
 
 
@@ -156,7 +157,7 @@ def world(tmp_path: Path) -> Iterator[World]:
     state = app.state.gateway
     admin = AdminClient(ISSUER, state.admin_token, http=gateway)
     for tool_id, (audience, action) in TOOLS.items():
-        admin.register_tool(tool_id, audience, action, f"{TOOL_HOST}/invoke/{tool_id}")
+        admin.register_tool(tool_id, audience, action, f"{TOOL_HOST}/invoke/{tool_id}", **TOOL_METADATA[tool_id])
     principal_key = generate_key()
     admin.register_principal(PRINCIPAL["sub"], PRINCIPAL["idp"], public_jwk(principal_key))
     yield World(

@@ -65,10 +65,36 @@ def enrol_agent(session: Session, submitted: dict[str, Any], actor: str) -> tupl
     return record, corr_id
 
 
-def register_tool(session: Session, tool_id: str, audience: str, action: str, endpoint: str) -> None:
+def register_tool(
+    session: Session,
+    tool_id: str,
+    audience: str,
+    action: str,
+    endpoint: str,
+    *,
+    impact_tier: int = 1,
+    state_changing: bool = False,
+    spend_arg: str | None = None,
+) -> None:
+    """Register one tool action with the attributes the policy decision point reads."""
+    if isinstance(impact_tier, bool) or not isinstance(impact_tier, int) or not 1 <= impact_tier <= 4:
+        raise RegistryError("tool-record-invalid", "impact_tier must be an integer from 1 to 4")
+    if spend_arg is not None and not spend_arg:
+        raise RegistryError("tool-record-invalid", "spend_arg must name an argument or be null")
     if session.get(ToolRow, tool_id) is not None:
         raise RegistryError("tool-exists", f"{tool_id} is already registered", status=409)
-    session.add(ToolRow(tool_id=tool_id, audience=audience, action=action, endpoint=endpoint, created_at=utc_now()))
+    session.add(
+        ToolRow(
+            tool_id=tool_id,
+            audience=audience,
+            action=action,
+            endpoint=endpoint,
+            impact_tier=impact_tier,
+            state_changing=state_changing,
+            spend_arg=spend_arg,
+            created_at=utc_now(),
+        )
+    )
     session.commit()
 
 

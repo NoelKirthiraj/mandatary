@@ -36,6 +36,12 @@ TOOLS: dict[str, tuple[str, str]] = {
     "payments.initiate": (f"{AUDIENCE_BASE}/payments", "initiate"),
 }
 
+# Registry attributes the policy decision point reads for each demo tool.
+TOOL_ATTRIBUTES: dict[str, dict[str, Any]] = {
+    "invoices.lookup": {"impact_tier": 1, "state_changing": False, "spend_arg": None},
+    "payments.initiate": {"impact_tier": 2, "state_changing": True, "spend_arg": "amount_cad"},
+}
+
 
 class ToolCall(BaseModel):
     action: str

@@ -2,8 +2,9 @@
 # Copyright 2026 Noel Kirthiraj
 # SPDX-License-Identifier: Apache-2.0
 #
-# Milestone 1 walking skeleton, end to end, with curl:
-#   enrol -> mandate -> token -> call (allowed and denied) -> verify
+# End to end with curl: enrol -> mandate -> token -> calls -> verify.
+# The calls show each milestone 2 outcome under the bank-ap-reconciler policy pack: a pack rule
+# denying, an allow, an escalation over 10,000 CAD and the mandate's spend limit denying.
 #
 # Prerequisites: `docker compose up -d --wait`, plus curl and jq on the host. Crypto steps
 # (key generation, mandate signing, DPoP proofs) run in the compose `cli` container so nothing
@@ -44,12 +45,14 @@ curl -fsS "${GATEWAY}/healthz" | jq .
 ADMIN_TOKEN="${MANDATARY_ADMIN_TOKEN:-$(docker compose exec -T gateway cat /var/lib/mandatary/admin-token)}"
 ADMIN=(-H "Authorization: Bearer ${ADMIN_TOKEN}")
 
-step "1. Register the two demo tools (idempotent)"
-for tool in "invoices.lookup invoices lookup" "payments.initiate payments initiate"; do
-  read -r tool_id audience_path action <<<"$tool"
+step "1. Register the two demo tools with their policy attributes (idempotent)"
+for tool in "invoices.lookup invoices lookup 1 false null" "payments.initiate payments initiate 2 true amount_cad"; do
+  read -r tool_id audience_path action tier changes spend <<<"$tool"
   post /v1/tools "$(jq -nc --arg t "$tool_id" --arg a "https://tools.mandatary.dev/${audience_path}" \
-      --arg x "$action" --arg e "http://tools:8081/invoke/${tool_id}" \
-      '{tool_id:$t, audience:$a, action:$x, endpoint:$e}')" "201 409" "${ADMIN[@]}" | jq -c .
+      --arg x "$action" --arg e "http://tools:8081/invoke/${tool_id}" --argjson tier "$tier" \
+      --argjson changes "$changes" --arg spend "$spend" \
+      '{tool_id:$t, audience:$a, action:$x, endpoint:$e, impact_tier:$tier, state_changing:$changes,
+        spend_arg:(if $spend == "null" then null else $spend end)}')" "201 409" "${ADMIN[@]}" | jq -c .
 done
 
 step "2. Trust the principal's signing key"
@@ -76,7 +79,7 @@ SVID="$(post /v1/dev/svid "$(jq -nc --arg id "$AGENT_ID" --argjson k "$AGENT_JWK
     201 "${ADMIN[@]}" | jq -r .svid)"
 echo "SVID issued for ${AGENT_ID}"
 
-step "5. The principal signs a mandate permitting invoices.lookup only"
+step "5. The principal signs a mandate: both tools, at most 15,000 CAD and 10 calls"
 NOW="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 if date -u -v+1H +%Y >/dev/null 2>&1; then EXPIRES="$(date -u -v+1H +%Y-%m-%dT%H:%M:%SZ)"
 else EXPIRES="$(date -u -d '+1 hour' +%Y-%m-%dT%H:%M:%SZ)"; fi
@@ -84,8 +87,9 @@ MANDATE_ID="$(cat /proc/sys/kernel/random/uuid 2>/dev/null || uuidgen | tr 'A-Z'
 MANDATE="$(jq -nc --arg m "$MANDATE_ID" --arg a "$AGENT_ID" --arg s "$PRINCIPAL_SUB" --arg i "$PRINCIPAL_IDP" \
     --arg nb "$NOW" --arg ex "$EXPIRES" '{
     mandate_id:$m, principal:{sub:$s, idp:$i, auth_level:"phishing-resistant"}, agent_id:$a,
-    parent_mandate_id:null, outcome:"Look up invoice INV-1001 and report its status",
-    permitted_tools:["invoices.lookup"], limits:{max_calls:10}, impact_tier:1,
+    parent_mandate_id:null, outcome:"Reconcile and pay vendor invoices",
+    permitted_tools:["invoices.lookup","payments.initiate"], limits:{max_calls:10, max_spend_cad:15000},
+    impact_tier:1,
     approval_policy_ref:"approval/default", not_before:$nb, expires:$ex}' \
   | cli mandate sign - --key "${KEYS}/principal-${RUN_ID}.jwk")"
 echo "$MANDATE" | jq -c '{mandate_id, permitted_tools, expires, signature: {alg: .signature.alg, kid: .signature.kid}}'
@@ -105,13 +109,29 @@ invoke() {
     -H "DPoP: $(cli dev dpop --key "${KEYS}/agent-${RUN_ID}.jwk" --url "${GATEWAY}/v1/invoke" --token "$TOKEN")"
 }
 
-step "7. Call a tool the mandate permits: allowed, and the tool receives an exchanged token"
+show() { jq -c '{decision: .decision.result, rules: .decision.rules_fired}'; }
+
+step "7. Pay before looking up the invoice: denied by the pack's look-before-you-pay rule"
+invoke payments.initiate '{"invoice_id":"INV-1001","amount_cad":"1250.00"}' 403 | show
+
+step "8. Look up the invoice: allowed; the tool receives an exchanged token, never the task token"
 invoke invoices.lookup '{"invoice_id":"INV-1001"}' 200 | jq -c '{decision: .decision.result, rules: .decision.rules_fired, result: .result.data}'
 
-step "8. Call a tool the mandate does not permit: denied by policy, the tool is never contacted"
-invoke payments.initiate '{"invoice_id":"INV-1001","amount_cad":"1250.00"}' 403 | jq -c '{decision: .decision.result, rules: .decision.rules_fired, policy_version: .decision.policy_version}'
+step "9. Pay 1,250 CAD: allowed, and 1,250 of the 15,000 CAD limit is used"
+invoke payments.initiate '{"invoice_id":"INV-1001","amount_cad":"1250.00"}' 200 | show
 
-step "9. Verify the task's evidence chain independently of the gateway"
+step "10. Pay 12,000 CAD: escalated, because payments over 10,000 CAD need a human approver"
+invoke payments.initiate '{"invoice_id":"INV-1002","amount_cad":"12000.00"}' 403 | show
+
+step "11. Pay 14,000 CAD: denied, it would take spend past the mandate's limit (deny outranks escalate)"
+DENIED="$(invoke payments.initiate '{"invoice_id":"INV-1003","amount_cad":"14000.00"}' 403)"
+echo "$DENIED" | show
+POLICY_VERSION="$(echo "$DENIED" | jq -r .decision.policy_version)"
+
+step "12. Every decision cites a stored policy version"
+curl -fsS "${GATEWAY}/v1/policies/${POLICY_VERSION}" "${ADMIN[@]}" | jq -c '{version, name, files: (.files | keys)}'
+
+step "13. Verify the task's evidence chain independently of the gateway"
 cli verify "$CORR_ID" --gateway "${MANDATARY_VERIFY_URL:-http://gateway:8080}" --admin-token "$ADMIN_TOKEN" -v
 
 printf '\n\033[1mDemo complete.\033[0m corr_id=%s\n' "$CORR_ID"

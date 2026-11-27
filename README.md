@@ -8,12 +8,12 @@ The specification is the working paper in [`docs/whitepaper.md`](docs/whitepaper
 
 ## Status
 
-Milestone 1, the walking skeleton, is done. Nothing here is production-ready: the gateway runs only with the dev identity adapter, which generates its own keys. See [`PLAN.md`](PLAN.md) for the milestones, their acceptance criteria and current status.
+Milestones 1 (walking skeleton) and 2 (policy and limits) are done. Nothing here is production-ready: the gateway runs only with the dev identity adapter, which generates its own keys. See [`PLAN.md`](PLAN.md) for the milestones, their acceptance criteria and current status.
 
 | Milestone | What it delivers | Status |
 | --- | --- | --- |
 | 1 Walking skeleton | Registry, signed mandate, task token, policy decision, evidence log, one tool, `scripts/demo.sh`, `mandatary verify` | done |
-| 2 Policy and limits | Cedar policies, cumulative limits, argument rules | planned |
+| 2 Policy and limits | Cedar schema and policy packs, cumulative limits, argument rules, impact tiers, escalate | done |
 | 3 Human sign-off | Impact-tiered approvals, kill switch | planned |
 | 4 Exchange and delegation | RFC 8693 per-tool tokens, attenuating delegation to subagents | planned |
 | 5 Identity federation | SPIFFE, Entra and Okta workload identity | planned |
@@ -30,20 +30,30 @@ docker compose up -d --wait     # Postgres 16, the gateway on :8080, two demo to
 scripts/demo.sh                 # enrol, mandate, token, call, verify
 ```
 
-The demo enrols an agent, has a principal sign a mandate that permits `invoices.lookup` only, obtains a task token, makes one call the mandate permits and one it does not, then verifies the task's evidence chain. It ends like this:
+The demo enrols an agent, has a principal sign a mandate permitting both demo tools up to 15,000 CAD, obtains a task token, then makes five calls under the `bank-ap-reconciler` policy pack. The chain it verifies at the end shows each outcome:
 
 ```
-== 9. Verify the task's evidence chain independently of the gateway
+== 13. Verify the task's evidence chain independently of the gateway
     0 mandate_issued
     1 token_issued
-    2 tool_call        invoices.lookup
-    3 decision         invoices.lookup allow M1-ALLOW-MANDATED-TOOL
-    4 token_exchanged  invoices.lookup
-    5 tool_result      invoices.lookup
-    6 tool_call        payments.initiate
-    7 decision         payments.initiate deny M1-DENY-TOOL-NOT-IN-MANDATE
-OK chain verifies: 8 events in correlation 27841f68-e914-40b2-9d48-109f0d96199d
+    2 tool_call        payments.initiate
+    3 decision         payments.initiate deny AP-DENY-PAYMENT-BEFORE-LOOKUP
+    4 tool_call        invoices.lookup
+    5 decision         invoices.lookup allow CORE-ALLOW-MANDATED-TOOL
+    6 token_exchanged  invoices.lookup
+    7 tool_result      invoices.lookup
+    8 tool_call        payments.initiate
+    9 decision         payments.initiate allow CORE-ALLOW-MANDATED-TOOL
+   10 token_exchanged  payments.initiate
+   11 tool_result      payments.initiate
+   12 tool_call        payments.initiate
+   13 decision         payments.initiate escalate AP-ESCALATE-PAYMENT-OVER-10K
+   14 tool_call        payments.initiate
+   15 decision         payments.initiate deny CORE-DENY-SPEND-LIMIT
+OK chain verifies: 16 events in correlation 7d047d4f-4d44-42ed-a6b5-223fa74701d1
 ```
+
+Upgrading a stack started before milestone 2? Tools registered then lack their policy attributes. Run `docker compose down -v` once to start clean.
 
 For a real agent, see [`examples/claude-agent-sdk`](examples/claude-agent-sdk): a Claude Agent SDK agent whose only tools are calls through the gateway.
 
@@ -51,12 +61,13 @@ For a real agent, see [`examples/claude-agent-sdk`](examples/claude-agent-sdk): 
 
 This is what `scripts/demo.sh` does. Keys, mandate signatures and DPoP proofs are made with the `mandatary` CLI. The demo runs it in the compose `cli` container (`docker compose run --rm -T cli ...`); with uv installed, `uv run mandatary ...` works the same way. `$ADMIN` is the admin token. With the dev adapter it is generated on first start: `docker compose exec -T gateway cat /var/lib/mandatary/admin-token`.
 
-**1. Register tools.** A tool absent from the registry cannot be permitted or routed to.
+**1. Register tools.** A tool absent from the registry cannot be permitted or routed to. The registry also holds what the policy decision point needs to know about the tool: its impact tier (1 to 4), whether a call changes state, and which argument, if any, is an amount spent in CAD.
 
 ```sh
 curl -X POST localhost:8080/v1/tools -H "Authorization: Bearer $ADMIN" -H 'Content-Type: application/json' \
-  -d '{"tool_id":"invoices.lookup","audience":"https://tools.mandatary.dev/invoices","action":"lookup",
-       "endpoint":"http://tools:8081/invoke/invoices.lookup"}'
+  -d '{"tool_id":"payments.initiate","audience":"https://tools.mandatary.dev/payments","action":"initiate",
+       "endpoint":"http://tools:8081/invoke/payments.initiate",
+       "impact_tier":2,"state_changing":true,"spend_arg":"amount_cad"}'
 ```
 
 **2. Trust a principal's signing key.**
@@ -82,7 +93,7 @@ curl -X POST localhost:8080/v1/dev/svid -H "Authorization: Bearer $ADMIN" -H 'Co
   -d '{"workload_id":"spiffe://dev.mandatary/agent/ap-reconciler","jwk":<agent public JWK>}'
 ```
 
-**5. The principal signs a mandate** (`schemas/task_mandate.schema.json`; the signature is a detached ES256 JWS over the canonical JSON of the other members).
+**5. The principal signs a mandate** (`schemas/task_mandate.schema.json`; the signature is a detached ES256 JWS over the canonical JSON of the other members). Its `limits` and `argument_rules` bound what the task may do; see [Policy](#policy).
 
 ```sh
 mandatary mandate sign mandate.json --key principal.jwk > signed-mandate.json
@@ -104,8 +115,9 @@ curl -X POST localhost:8080/v1/invoke -H 'Content-Type: application/json' \
   -H "Authorization: DPoP $TOKEN" \
   -H "DPoP: $(mandatary dev dpop --key agent.jwk --url http://localhost:8080/v1/invoke --token $TOKEN)" \
   -d '{"tool":"invoices.lookup","args":{"invoice_id":"INV-1001"}}'
-# 200 {"decision":{"result":"allow","rules_fired":["M1-ALLOW-MANDATED-TOOL"],...},"result":{...}}
-# 403 {"decision":{"result":"deny","rules_fired":["M1-DENY-TOOL-NOT-IN-MANDATE"],...}}
+# 200 {"decision":{"result":"allow","rules_fired":["CORE-ALLOW-MANDATED-TOOL"],"policy_version":"bank-ap-reconciler@..."},"result":{...}}
+# 403 {"decision":{"result":"deny","rules_fired":["CORE-DENY-SPEND-LIMIT"],...}}
+# 403 {"decision":{"result":"escalate","rules_fired":["AP-ESCALATE-PAYMENT-OVER-10K"],...}}
 ```
 
 **8. Verify the evidence chain.** `mandatary verify` fetches the task's events and checks every schema, sequence number, link and hash itself. `--file` verifies an exported JSON file offline.
@@ -114,9 +126,21 @@ curl -X POST localhost:8080/v1/invoke -H 'Content-Type: application/json' \
 mandatary verify <corr_id> --gateway http://localhost:8080 --admin-token $ADMIN -v
 ```
 
+## Policy
+
+Every invocation is decided by Cedar, outside the model, as a pure function of the mandate, the agent record, the invocation, the task's limit counters, risk signals and the policy version (invariant 2). The gateway runs one policy pack, set by `MANDATARY_POLICY_PACK` (default `bank-ap-reconciler`). A pack is a directory of `.cedar` files under [`policies/`](policies). It always includes the core policy ([`core.cedar`](src/mandatary/policy/core.cedar)), and every rule is validated against the [Cedar schema](src/mandatary/policy/schema.cedarschema) when the gateway starts; a pack that fails validation stops the gateway from starting.
+
+Decisions are made in two steps. First, Cedar action `invoke`: any forbid denies, otherwise a permit allows. Then, only for a call that would be allowed, action `require_approval`: any permit turns the result into `escalate`. Deny therefore always outranks escalate. Every rule carries an `@id`, and every rule that fired is reported in `rules_fired`.
+
+- **Limits.** The mandate's `max_calls`, `max_spend_cad` and `max_state_changes` bound what the task is allowed to do. A call that would take a counter past its limit is denied (`CORE-DENY-CALL-LIMIT`, `CORE-DENY-SPEND-LIMIT`, `CORE-DENY-STATE-CHANGE-LIMIT`). Only allowed calls count. Counters are locked for the duration of each decision, so concurrent calls cannot share a remaining budget. A spend amount must be a non-negative integer or decimal string with at most two places (`CORE-DENY-SPEND-AMOUNT-INVALID`).
+- **Argument rules.** `argument_rules` maps a tool to per-argument constraints: `max`, `min`, `enum`, `const`, `pattern`. A violation denies with `CORE-DENY-ARGUMENT-RULE` plus one `ARG:<argument>:<operator>` entry per violated constraint. A constrained argument that is missing is `ARG:<argument>:required`. A mandate with malformed rules gets no token (`argument-rule-invalid`).
+- **Impact tiers.** The effective tier is the higher of the mandate's `impact_tier` and the tool's. Tier 3 and above escalates (`CORE-ESCALATE-TIER-3`). An `anomaly` risk signal escalates tier 2 (`CORE-ESCALATE-ANOMALY`). Risk signals are inputs a rule may read; they cannot decide on their own. Until milestone 3 adds the approval service, an escalated call returns 403 with `"result": "escalate"` and the tool is not called.
+- **Versions.** A policy version is `<pack>@<digest>` over every file in the set: core, schema and pack. The gateway stores each version's text before its first decision, so `GET /v1/policies/{version}` (admin) returns exactly what decided any recorded call.
+- **Pack tests.** A pack's `cases.json` lists invocations and their expected result and rules; `uv run pytest tests/unit/test_policy_packs.py` runs every pack's cases. The example pack, [`bank-ap-reconciler`](policies/bank-ap-reconciler), adds three rules: no payment before an invoice lookup (`AP-DENY-PAYMENT-BEFORE-LOOKUP`), approval for payments over 10,000 CAD (`AP-ESCALATE-PAYMENT-OVER-10K`) and approval for any state change by an agent rated `E23:high` (`AP-ESCALATE-HIGH-RISK-STATE-CHANGE`). Its thresholds are illustrative.
+
 ## Refusals
 
-When the gateway refuses a request before the policy decision point runs, it records a `decision` event with `policy_version` `issuer-checks@m1` and the failed check in `rules_fired` ([ADR 0001](docs/adr/0001-record-gateway-refusals-as-decision-events.md)). Token issuance checks run in this order: `mandate-schema-invalid`, `mandate-signer-unknown`, `mandate-signer-not-principal`, `mandate-signature-invalid`, `mandate-not-yet-valid`, `mandate-expired`, `delegation-not-supported`, `mandate-replayed`, `workload-credential-invalid`, `dpop-proof-invalid`, `workload-key-mismatch`, `agent-not-registered`, `agent-not-approved`, `workload-identity-mismatch`, `config-digest-mismatch`, `tool-not-in-manifest`, `tool-not-registered`. Invocation checks: `task-not-active`, `dpop-proof-invalid`, `token-sender-mismatch`, `task-token-invalid`, `agent-config-changed`.
+When the gateway refuses a request before the policy decision point runs, it records a `decision` event with `policy_version` `issuer-checks@m1` and the failed check in `rules_fired` ([ADR 0001](docs/adr/0001-record-gateway-refusals-as-decision-events.md)). Token issuance checks run in this order: `mandate-schema-invalid`, `mandate-signer-unknown`, `mandate-signer-not-principal`, `mandate-signature-invalid`, `argument-rule-invalid`, `mandate-not-yet-valid`, `mandate-expired`, `delegation-not-supported`, `mandate-replayed`, `workload-credential-invalid`, `dpop-proof-invalid`, `workload-key-mismatch`, `agent-not-registered`, `agent-not-approved`, `workload-identity-mismatch`, `config-digest-mismatch`, `tool-not-in-manifest`, `tool-not-registered`. Invocation checks: `task-not-active`, `dpop-proof-invalid`, `token-sender-mismatch`, `task-token-invalid`, `agent-config-changed`.
 
 ## Development
 
@@ -136,6 +160,7 @@ PLAN.md          milestones and acceptance criteria
 docs/            the whitepaper, figures and ADRs
 schemas/         JSON Schema for the five record types (agent record, task mandate, task token, tool token, evidence event)
 src/mandatary/   the gateway: registry, issuer, policy decision point, evidence log, identity adapters, CLI
+policies/        policy packs (the bank-ap-reconciler example) and their test cases
 alembic/         database migrations
 examples/        demo tools and the Claude Agent SDK example
 scripts/demo.sh  the end-to-end walkthrough

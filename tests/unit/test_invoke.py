@@ -71,8 +71,8 @@ def test_call_outside_mandate_is_denied_and_never_reaches_tool(world: World) -> 
 
     assert status == 403
     assert body["decision"]["result"] == "deny"
-    assert body["decision"]["rules_fired"] == ["M1-DENY-TOOL-NOT-IN-MANDATE"]
-    assert body["decision"]["policy_version"].startswith("m1-baseline@")
+    assert "CORE-DENY-TOOL-NOT-IN-MANDATE" in body["decision"]["rules_fired"]
+    assert body["decision"]["policy_version"].startswith("bank-ap-reconciler@")
     assert world.tool_requests == []
 
 

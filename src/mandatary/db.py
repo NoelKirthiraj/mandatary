@@ -19,7 +19,20 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import JSON, DateTime, Engine, ForeignKey, Integer, String, UniqueConstraint, create_engine
+from sqlalchemy import (
+    JSON,
+    BigInteger,
+    Boolean,
+    DateTime,
+    Engine,
+    ForeignKey,
+    Integer,
+    String,
+    UniqueConstraint,
+    create_engine,
+    false,
+    text,
+)
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.engine import make_url
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
@@ -50,6 +63,11 @@ class ToolRow(Base):
     audience: Mapped[str] = mapped_column(String(512), unique=True)
     action: Mapped[str] = mapped_column(String(128))
     endpoint: Mapped[str] = mapped_column(String(1024))
+    # Policy inputs: the tool's impact tier, whether a call changes state, and which argument
+    # (if any) carries the amount spent, in CAD.
+    impact_tier: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
+    state_changing: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
+    spend_arg: Mapped[str | None] = mapped_column(String(128), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
 
@@ -85,9 +103,23 @@ class TaskRow(Base):
     token_jti: Mapped[str] = mapped_column(String(64), unique=True)
     jkt: Mapped[str] = mapped_column(String(128))
     state: Mapped[str] = mapped_column(String(16))
+    # Limit counters: what the task has been allowed to do. Spend is held in cents.
     calls: Mapped[int] = mapped_column(Integer, default=0)
+    spend_cents: Mapped[int] = mapped_column(BigInteger, default=0, server_default="0")
+    state_changes: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    tools_used: Mapped[list[str]] = mapped_column(JSONType, default=list, server_default=text("'[]'"))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class PolicyVersionRow(Base):
+    """Every policy version the gateway has run, so each decision's policy_version resolves to text."""
+
+    __tablename__ = "policy_versions"
+    version: Mapped[str] = mapped_column(String(160), primary_key=True)
+    name: Mapped[str] = mapped_column(String(128))
+    files: Mapped[dict[str, str]] = mapped_column(JSONType)
+    first_loaded_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
 
 class EvidenceRow(Base):
