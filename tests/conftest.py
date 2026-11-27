@@ -18,7 +18,7 @@ from __future__ import annotations
 import uuid
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -32,7 +32,7 @@ from examples.demo_tools.app import TOOL_ATTRIBUTES, TOOLS
 from examples.demo_tools.app import create_app as create_tools_app
 from mandatary import mandate as mandate_mod
 from mandatary.canonical import isoformat, utc_now
-from mandatary.client import AdminClient, AgentClient
+from mandatary.client import AdminClient, AgentClient, ApproverClient
 from mandatary.config import Settings
 from mandatary.db import make_engine
 from mandatary.gateway import create_app
@@ -91,6 +91,19 @@ def unsigned_mandate(agent_id: str = AGENT_ID, **overrides: Any) -> dict[str, An
     return mandate
 
 
+class FakeClock:
+    """A controllable clock for approval timeouts. Starts at the real time; moves only when told."""
+
+    def __init__(self) -> None:
+        self.current = utc_now()
+
+    def now(self) -> datetime:
+        return self.current
+
+    def advance(self, seconds: float) -> None:
+        self.current += timedelta(seconds=seconds)
+
+
 @dataclass
 class World:
     """A running gateway with the two demo tools registered and one trusted principal."""
@@ -102,8 +115,19 @@ class World:
     admin: AdminClient
     principal_key: ECKey
     ca: DevIdentityAdapter
+    clock: FakeClock = field(default_factory=FakeClock)
     tool_requests: list[httpx.Request] = field(default_factory=list)
     before_tool_call: list[Callable[[httpx.Request], None]] = field(default_factory=list)
+
+    def approver(self, sub: str = "approver@example.ca", max_tier: int = 3) -> ApproverClient:
+        """Register an approver and return a client holding their signing key."""
+        key = generate_key()
+        self.admin.register_approver(sub, f"Approver {sub}", max_tier, public_jwk(key))
+        return ApproverClient(ISSUER, sub, key, http=self.gateway)
+
+    def sweep(self) -> int:
+        """Run the approval timeout sweep once at the fake clock's time."""
+        return int(self.gateway.app.state.gateway.sweep_expired_approvals())  # type: ignore[attr-defined]
 
     def enrol(self, **overrides: Any) -> dict[str, Any]:
         return dict(self.admin.enrol_agent(agent_record(**overrides))["agent"])
@@ -151,7 +175,8 @@ def world(tmp_path: Path) -> Iterator[World]:
         return httpx.Response(response.status_code, content=response.content, headers=response.headers)
 
     tool_http = httpx.Client(transport=httpx.MockTransport(route_to_tools))
-    app = create_app(settings, engine=engine, tool_client=tool_http, create_tables=True)
+    clock = FakeClock()
+    app = create_app(settings, engine=engine, tool_client=tool_http, create_tables=True, clock=clock.now)
     gateway = TestClient(app)
     holder["gateway"] = gateway
     state = app.state.gateway
@@ -168,6 +193,7 @@ def world(tmp_path: Path) -> Iterator[World]:
         admin=admin,
         principal_key=principal_key,
         ca=DevIdentityAdapter.from_dir(settings.dev_key_dir),
+        clock=clock,
         tool_requests=requests,
         before_tool_call=hooks,
     )

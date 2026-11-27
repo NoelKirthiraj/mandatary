@@ -1,0 +1,6 @@
+{
+  "approval/default": {
+    "3": {"timeout_seconds": 900, "fallback": "deny", "min_approver_tier": 3},
+    "4": {"timeout_seconds": 3600, "fallback": "deny", "min_approver_tier": 4}
+  }
+}

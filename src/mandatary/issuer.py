@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import time
 import uuid
+from collections.abc import Collection
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
@@ -89,6 +90,7 @@ def issue_task(
     dpop_proof: str,
     config_digest: str,
     request_url: str,
+    approval_policies: Collection[str] = ("approval/default",),
 ) -> IssuedTask:
     """Verify everything invariant 1 requires, then record and mint a task token."""
     corr_id = str(uuid.uuid4())
@@ -104,6 +106,7 @@ def issue_task(
             dpop_proof,
             config_digest,
             request_url,
+            approval_policies,
         )
     except _Refusal as refusal:
         session.rollback()
@@ -140,6 +143,7 @@ def _issue(
     dpop_proof: str,
     config_digest: str,
     request_url: str,
+    approval_policies: Collection[str],
 ) -> IssuedTask:
     # (a) The mandate is well formed and its signature verifies under a key bound to its principal.
     try:
@@ -164,6 +168,11 @@ def _issue(
         validate_rules(mandate.get("argument_rules", {}))
     except ArgumentRuleError as exc:
         raise _Refusal("argument-rule-invalid", str(exc)) from exc
+    _check(
+        mandate["approval_policy_ref"] in approval_policies,
+        "approval-policy-unknown",
+        f"the active policy defines no approval policy {mandate['approval_policy_ref']!r}",
+    )
     now = utc_now()
     _check(parse_time(mandate["not_before"]) <= now, "mandate-not-yet-valid", "mandate not_before is in the future")
     expires = parse_time(mandate["expires"])

@@ -1,5 +1,12 @@
 # Copyright 2026 Noel Kirthiraj
 # SPDX-License-Identifier: Apache-2.0
+FROM node:26-slim AS console
+WORKDIR /console
+COPY console/package.json console/package-lock.json ./
+RUN npm ci
+COPY console ./
+RUN npm run build
+
 FROM python:3.12-slim
 
 COPY --from=ghcr.io/astral-sh/uv:0.13.10 /uv /bin/uv
@@ -15,6 +22,7 @@ COPY alembic ./alembic
 COPY alembic.ini ./
 COPY examples/__init__.py ./examples/__init__.py
 COPY examples/demo_tools ./examples/demo_tools
+COPY --from=console /console/dist ./console/dist
 RUN uv sync --frozen --no-dev \
  && useradd --system --uid 10001 --no-create-home mandatary \
  && mkdir -p /var/lib/mandatary /demo \

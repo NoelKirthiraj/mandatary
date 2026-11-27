@@ -30,7 +30,7 @@ import pytest
 from mandatary import mandate as mandate_mod
 from mandatary.canonical import isoformat, utc_now
 from mandatary.cli import main as cli_main
-from mandatary.client import AdminClient, AgentClient, GatewayError
+from mandatary.client import AdminClient, AgentClient, ApproverClient, GatewayError
 from mandatary.evidence import verify_chain
 from mandatary.keys import generate_key, public_jwk
 from mandatary.registry import config_digest
@@ -165,3 +165,33 @@ def test_concurrent_payments_never_exceed_the_spend_limit(admin: AdminClient) ->
     assert verify_chain(events).ok
     allowed = [e for e in events if e["type"] == "decision" and e["decision"]["result"] == "allow"]
     assert len(allowed) == 1 + 5
+
+
+def test_escalated_payment_waits_for_a_signed_approval(admin: AdminClient) -> None:
+    approver_key = generate_key()
+    approver_sub = f"approver-{uuid.uuid4().hex[:6]}@example.ca"
+    admin.register_approver(approver_sub, "Integration Approver", 3, public_jwk(approver_key))
+    approver = ApproverClient(URL, approver_sub, approver_key)
+    agent = start_task(admin, sorted(TOOLS), limits={"max_spend_cad": 30000})
+    assert agent.invoke("invoices.lookup", {"invoice_id": "INV-1001"})[0] == 200
+    status, body = agent.invoke("payments.initiate", {"invoice_id": "INV-1001", "amount_cad": "12000.00"})
+    assert status == 202
+    assert agent.approval_status(body["approval_id"])[1]["status"] == "pending"
+
+    assert approver.decide(body["approval_id"], "approved")["status"] == "approved"
+
+    status, result = agent.wait(body["approval_id"], timeout=10, interval=0.1)
+    assert (status, result["status"], result["tool_status"]) == (200, "approved", "ok")
+    assert agent.corr_id is not None
+    chain = admin.evidence(agent.corr_id)
+    assert verify_chain(chain).ok
+    assert [e["type"] for e in chain][-4:] == ["escalation", "approval", "token_exchanged", "tool_result"]
+
+
+def test_kill_stops_a_running_task(admin: AdminClient) -> None:
+    agent = start_task(admin, sorted(TOOLS))
+    assert agent.invoke("invoices.lookup", {"invoice_id": "INV-1001"})[0] == 200
+    assert agent.corr_id is not None
+    admin.kill(agent.corr_id, "integration test")
+    status, body = agent.invoke("invoices.lookup", {"invoice_id": "INV-1002"})
+    assert (status, body["error"]) == (401, "task-not-active")

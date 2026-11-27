@@ -8,13 +8,13 @@ The specification is the working paper in [`docs/whitepaper.md`](docs/whitepaper
 
 ## Status
 
-Milestones 1 (walking skeleton) and 2 (policy and limits) are done. Nothing here is production-ready: the gateway runs only with the dev identity adapter, which generates its own keys. See [`PLAN.md`](PLAN.md) for the milestones, their acceptance criteria and current status.
+Milestones 1 (walking skeleton), 2 (policy and limits) and 3 (human sign-off) are done. Nothing here is production-ready: the gateway runs only with the dev identity adapter, which generates its own keys. See [`PLAN.md`](PLAN.md) for the milestones, their acceptance criteria and current status.
 
 | Milestone | What it delivers | Status |
 | --- | --- | --- |
 | 1 Walking skeleton | Registry, signed mandate, task token, policy decision, evidence log, one tool, `scripts/demo.sh`, `mandatary verify` | done |
 | 2 Policy and limits | Cedar schema and policy packs, cumulative limits, argument rules, impact tiers, escalate | done |
-| 3 Human sign-off | Impact-tiered approvals, kill switch | planned |
+| 3 Human sign-off | Approval queue routed by tier, approver console, timeouts with fallback, kill switch, signed approval events | done |
 | 4 Exchange and delegation | RFC 8693 per-tool tokens, attenuating delegation to subagents | planned |
 | 5 Identity federation | SPIFFE, Entra and Okta workload identity | planned |
 | 6 Evidence and exports | Hash-chained log, E-23 inventory export, replay | planned |
@@ -30,10 +30,10 @@ docker compose up -d --wait     # Postgres 16, the gateway on :8080, two demo to
 scripts/demo.sh                 # enrol, mandate, token, call, verify
 ```
 
-The demo enrols an agent, has a principal sign a mandate permitting both demo tools up to 15,000 CAD, obtains a task token, then makes five calls under the `bank-ap-reconciler` policy pack. The chain it verifies at the end shows each outcome:
+The demo enrols an agent and an approver. A principal signs a mandate permitting both demo tools up to 15,000 CAD, and the agent obtains a task token. Under the `bank-ap-reconciler` policy pack the agent's calls are denied by a pack rule, allowed, suspended until the approver signs, and denied by the spend limit. Finally the approver kills the task and the agent's next call fails. The chain it verifies at the end shows each step:
 
 ```
-== 13. Verify the task's evidence chain independently of the gateway
+== 16. Verify the task's evidence chain independently of the gateway
     0 mandate_issued
     1 token_issued
     2 tool_call        payments.initiate
@@ -48,12 +48,20 @@ The demo enrols an agent, has a principal sign a mandate permitting both demo to
    11 tool_result      payments.initiate
    12 tool_call        payments.initiate
    13 decision         payments.initiate escalate AP-ESCALATE-PAYMENT-OVER-10K
-   14 tool_call        payments.initiate
-   15 decision         payments.initiate deny CORE-DENY-SPEND-LIMIT
-OK chain verifies: 16 events in correlation 7d047d4f-4d44-42ed-a6b5-223fa74701d1
+   14 escalation       payments.initiate escalate AP-ESCALATE-PAYMENT-OVER-10K
+   15 approval         payments.initiate approved by approver@example.ca (signed)
+   16 token_exchanged  payments.initiate
+   17 tool_result      payments.initiate
+   18 tool_call        payments.initiate
+   19 decision         payments.initiate deny CORE-DENY-SPEND-LIMIT
+   20 revocation       killed by approver@example.ca (signed)
+   21 decision         deny task-not-active
+OK chain verifies: 22 events in correlation 28389216-8531-4e8e-885b-93bd795e282c
 ```
 
-Upgrading a stack started before milestone 2? Tools registered then lack their policy attributes. Run `docker compose down -v` once to start clean.
+The approver console is at <http://localhost:8080/console/>. Sign in with an approver's identifier and private JWK: the demo leaves one in the `cli` container's `/demo` volume, or register your own with `POST /v1/approvers`.
+
+Upgrading a stack started before milestone 2? Tools registered then lack their policy attributes. Run `docker compose down -v` once to start clean. Migrations apply automatically when the gateway starts.
 
 For a real agent, see [`examples/claude-agent-sdk`](examples/claude-agent-sdk): a Claude Agent SDK agent whose only tools are calls through the gateway.
 
@@ -117,10 +125,19 @@ curl -X POST localhost:8080/v1/invoke -H 'Content-Type: application/json' \
   -d '{"tool":"invoices.lookup","args":{"invoice_id":"INV-1001"}}'
 # 200 {"decision":{"result":"allow","rules_fired":["CORE-ALLOW-MANDATED-TOOL"],"policy_version":"bank-ap-reconciler@..."},"result":{...}}
 # 403 {"decision":{"result":"deny","rules_fired":["CORE-DENY-SPEND-LIMIT"],...}}
-# 403 {"decision":{"result":"escalate","rules_fired":["AP-ESCALATE-PAYMENT-OVER-10K"],...}}
+# 202 {"status":"pending","approval_id":"...","expires_at":"...","decision":{"result":"escalate",...}}
 ```
 
-**8. Verify the evidence chain.** `mandatary verify` fetches the task's events and checks every schema, sequence number, link and hash itself. `--file` verifies an exported JSON file offline.
+**8. Sign off a suspended call.** The agent polls `GET /v1/invoke/{approval_id}` (task token and a DPoP proof for that URL) until an approver resolves it. An approver works in the console, or with the CLI:
+
+```sh
+curl -X POST localhost:8080/v1/approvers -H "Authorization: Bearer $ADMIN" -H 'Content-Type: application/json' \
+  -d '{"sub":"approver@example.ca","display_name":"AP Approver","max_tier":3,"jwk":<approver public JWK>}'
+mandatary approver decide <approval_id> approved --key approver.jwk --sub approver@example.ca --gateway http://localhost:8080
+mandatary approver kill <corr_id> --reason "suspected compromise" --key approver.jwk --sub approver@example.ca
+```
+
+**9. Verify the evidence chain.** `mandatary verify` fetches the task's events and checks every schema, sequence number, link and hash itself. `--file` verifies an exported JSON file offline.
 
 ```sh
 mandatary verify <corr_id> --gateway http://localhost:8080 --admin-token $ADMIN -v
@@ -138,9 +155,19 @@ Decisions are made in two steps. First, Cedar action `invoke`: any forbid denies
 - **Versions.** A policy version is `<pack>@<digest>` over every file in the set: core, schema and pack. The gateway stores each version's text before its first decision, so `GET /v1/policies/{version}` (admin) returns exactly what decided any recorded call.
 - **Pack tests.** A pack's `cases.json` lists invocations and their expected result and rules; `uv run pytest tests/unit/test_policy_packs.py` runs every pack's cases. The example pack, [`bank-ap-reconciler`](policies/bank-ap-reconciler), adds three rules: no payment before an invoice lookup (`AP-DENY-PAYMENT-BEFORE-LOOKUP`), approval for payments over 10,000 CAD (`AP-ESCALATE-PAYMENT-OVER-10K`) and approval for any state change by an agent rated `E23:high` (`AP-ESCALATE-HIGH-RISK-STATE-CHANGE`). Its thresholds are illustrative.
 
+## Human sign-off
+
+An escalated call is suspended, not refused ([ADR 0002](docs/adr/0002-human-sign-off-semantics.md)).
+
+- **Queue and routing.** The gateway opens an approval routed at the call's tier, at least tier 3. Only approvers registered with a `max_tier` at or above the approval policy's `min_approver_tier` see or can decide it. The approver is shown the mandate, the proposed call and its full arguments, the agent's rationale, the policy evaluation, the evidence so far, and the call's effect on each limit.
+- **Signed decisions.** An approver signs each decision with their key: an ES256 JWS binding the approval, the task, the tool and the argument digest. The signature is the credential. Nothing an agent holds can produce one, and a principal cannot approve their own task. On approval the gateway re-checks the policy against current counters and then executes exactly the approved call, once. A deny on re-check prevails.
+- **Timeouts.** Each approval policy sets a timeout, fallback and minimum approver tier for tiers 3 and 4. Core's `approval/default` allows 900 seconds at tier 3 and 3,600 at tier 4. The only fallback is deny. A background sweep, and any read of the approval, resolves it once its deadline passes. A pack may add policies in `approval.json`; a mandate names one in `approval_policy_ref`.
+- **Kill.** `POST /v1/tasks/{corr_id}/kill`, by the admin or with an approver's signed kill, revokes a running task without the agent's cooperation. The agent's next call fails, and any pending approvals are resolved as killed.
+- **Evidence.** Every outcome is an `approval` event whose `sig` verifies under the approver's registered key or, for timeouts and admin kills, the gateway's published key. A kill also writes a `revocation` event before it takes effect.
+
 ## Refusals
 
-When the gateway refuses a request before the policy decision point runs, it records a `decision` event with `policy_version` `issuer-checks@m1` and the failed check in `rules_fired` ([ADR 0001](docs/adr/0001-record-gateway-refusals-as-decision-events.md)). Token issuance checks run in this order: `mandate-schema-invalid`, `mandate-signer-unknown`, `mandate-signer-not-principal`, `mandate-signature-invalid`, `argument-rule-invalid`, `mandate-not-yet-valid`, `mandate-expired`, `delegation-not-supported`, `mandate-replayed`, `workload-credential-invalid`, `dpop-proof-invalid`, `workload-key-mismatch`, `agent-not-registered`, `agent-not-approved`, `workload-identity-mismatch`, `config-digest-mismatch`, `tool-not-in-manifest`, `tool-not-registered`. Invocation checks: `task-not-active`, `dpop-proof-invalid`, `token-sender-mismatch`, `task-token-invalid`, `agent-config-changed`.
+When the gateway refuses a request before the policy decision point runs, it records a `decision` event with `policy_version` `issuer-checks@m1` and the failed check in `rules_fired` ([ADR 0001](docs/adr/0001-record-gateway-refusals-as-decision-events.md)). Token issuance checks run in this order: `mandate-schema-invalid`, `mandate-signer-unknown`, `mandate-signer-not-principal`, `mandate-signature-invalid`, `argument-rule-invalid`, `approval-policy-unknown`, `mandate-not-yet-valid`, `mandate-expired`, `delegation-not-supported`, `mandate-replayed`, `workload-credential-invalid`, `dpop-proof-invalid`, `workload-key-mismatch`, `agent-not-registered`, `agent-not-approved`, `workload-identity-mismatch`, `config-digest-mismatch`, `tool-not-in-manifest`, `tool-not-registered`. Invocation checks: `task-not-active`, `dpop-proof-invalid`, `token-sender-mismatch`, `task-token-invalid`, `agent-config-changed`. Refused approval attempts are recorded with `policy_version` `approval-checks@m3`: `approval-payload-mismatch`, `approval-stale`, `approver-tier-insufficient`, `approver-is-principal`.
 
 ## Development
 
@@ -150,6 +177,8 @@ uv run pytest                                              # unit tests, no netw
 uv run mypy                                                # strict
 uv run ruff check . && uv run ruff format --check .
 MANDATARY_URL=http://localhost:8080 uv run pytest -m integration   # against docker compose
+uv run playwright install chromium && MANDATARY_URL=http://localhost:8080 uv run pytest -m e2e   # the console, in a browser
+(cd console && npm ci && npm run typecheck && npm test)              # console signing tests
 ```
 
 ## Repository layout
@@ -162,6 +191,7 @@ schemas/         JSON Schema for the five record types (agent record, task manda
 src/mandatary/   the gateway: registry, issuer, policy decision point, evidence log, identity adapters, CLI
 policies/        policy packs (the bank-ap-reconciler example) and their test cases
 alembic/         database migrations
+console/         the approver console (React, Vite), served by the gateway at /console
 examples/        demo tools and the Claude Agent SDK example
 scripts/demo.sh  the end-to-end walkthrough
 tests/           unit tests (no network) and integration tests (against docker compose)

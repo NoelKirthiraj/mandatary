@@ -105,7 +105,7 @@ def test_tier_three_tool_returns_escalate_and_is_not_called(world: World) -> Non
     )
     status, body = agent.invoke("vendors.update_bank_details", {"vendor": "V-001", "account": "000-1"})
 
-    assert status == 403
+    assert status == 202
     assert body["decision"]["result"] == "escalate"
     assert body["decision"]["rules_fired"] == ["CORE-ESCALATE-TIER-3"]
     assert world.tool_requests == []
@@ -116,7 +116,7 @@ def test_tier_three_mandate_escalates_every_call(world: World) -> None:
     agent = start(world, impact_tier=3)
     status, body = agent.invoke("invoices.lookup", {"invoice_id": "INV-1001"})
     assert (status, body["decision"]["result"], body["decision"]["rules_fired"]) == (
-        403,
+        202,
         "escalate",
         ["CORE-ESCALATE-TIER-3"],
     )
@@ -127,7 +127,7 @@ def test_payment_over_ten_thousand_escalates(world: World) -> None:
     agent.invoke("invoices.lookup", {"invoice_id": "INV-1001"})
     status, body = pay(agent, "10000.01")
     assert (status, body["decision"]["result"], body["decision"]["rules_fired"]) == (
-        403,
+        202,
         "escalate",
         ["AP-ESCALATE-PAYMENT-OVER-10K"],
     )

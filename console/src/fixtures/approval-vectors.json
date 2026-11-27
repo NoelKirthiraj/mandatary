@@ -1,0 +1,31 @@
+{
+  "description": "Shared test vectors. The console (vitest) and the gateway (pytest) must agree on these exactly. Public key material only.",
+  "thumbprint": {
+    "jwk": {"crv": "P-256", "x": "kki5c3Pqj9LlpgqAxHwREwtXIOCAVWPVClkflc5dyD4", "y": "jI4Ps-jkvgvQNrZH9y4if-bl0jNy_K1H6H_r-x6RzMA", "kty": "EC"},
+    "expected": "3vcyCbRODcV6jLwEbGrXMEmE1YQMqwfjOaGCJuahfnQ"
+  },
+  "payload": {
+    "entry": {
+      "approval_id": "6f1d1f8e-3c41-4d2e-9a77-1b0c6c1c0a01",
+      "corr_id": "2b4f9a50-7e1e-4a8b-8f3a-5d6c7e8f9a0b",
+      "mandate": {"mandate_id": "9c8b7a6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d"},
+      "action": {"tool": "payments.initiate", "args": {"invoice_id": "INV-1001", "amount_cad": "12000.00"}},
+      "args_digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+    },
+    "decision": "approved",
+    "approver": "approver@example.ca",
+    "iat": 1795800000,
+    "audience": "http://localhost:8080",
+    "expected": {
+      "approval_id": "6f1d1f8e-3c41-4d2e-9a77-1b0c6c1c0a01",
+      "corr_id": "2b4f9a50-7e1e-4a8b-8f3a-5d6c7e8f9a0b",
+      "mandate_id": "9c8b7a6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d",
+      "tool": "payments.initiate",
+      "args_digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+      "decision": "approved",
+      "approver": "approver@example.ca",
+      "iat": 1795800000,
+      "aud": "http://localhost:8080"
+    }
+  }
+}

@@ -102,6 +102,7 @@ class TaskRow(Base):
     agent_id: Mapped[str] = mapped_column(ForeignKey("agents.agent_id"))
     token_jti: Mapped[str] = mapped_column(String(64), unique=True)
     jkt: Mapped[str] = mapped_column(String(128))
+    # active, or killed (revoked by a gateway operation; invariant 7)
     state: Mapped[str] = mapped_column(String(16))
     # Limit counters: what the task has been allowed to do. Spend is held in cents.
     calls: Mapped[int] = mapped_column(Integer, default=0)
@@ -110,6 +111,47 @@ class TaskRow(Base):
     tools_used: Mapped[list[str]] = mapped_column(JSONType, default=list, server_default=text("'[]'"))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class ApproverRow(Base):
+    """Trust store: people who may sign approval decisions, up to ``max_tier``."""
+
+    __tablename__ = "approvers"
+    kid: Mapped[str] = mapped_column(String(256), primary_key=True)
+    sub: Mapped[str] = mapped_column(String(512), index=True)
+    display_name: Mapped[str] = mapped_column(String(256))
+    max_tier: Mapped[int] = mapped_column(Integer)
+    jwk: Mapped[dict[str, Any]] = mapped_column(JSONType)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class ApprovalRow(Base):
+    """One suspended invocation awaiting sign-off. Operational state; the evidence log is the record.
+
+    It holds the full arguments, which the approver must see, unlike the evidence log, which
+    holds only their digest and a type projection.
+    """
+
+    __tablename__ = "approvals"
+    approval_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    corr_id: Mapped[str] = mapped_column(ForeignKey("tasks.corr_id"), index=True)
+    mandate_id: Mapped[str] = mapped_column(String(36))
+    agent_id: Mapped[str] = mapped_column(String(512))
+    principal_sub: Mapped[str] = mapped_column(String(512))
+    tool: Mapped[str] = mapped_column(String(256))
+    args: Mapped[dict[str, Any]] = mapped_column(JSONType)
+    args_digest: Mapped[str] = mapped_column(String(80))
+    rationale: Mapped[str | None] = mapped_column(String(4000), nullable=True)
+    decision: Mapped[dict[str, Any]] = mapped_column(JSONType)
+    tier: Mapped[int] = mapped_column(Integer)
+    min_approver_tier: Mapped[int] = mapped_column(Integer)
+    approval_policy_ref: Mapped[str] = mapped_column(String(256))
+    # pending, approved, rejected, timeout, killed, or denied (approved but refused on re-check)
+    status: Mapped[str] = mapped_column(String(16), index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    resolution: Mapped[dict[str, Any] | None] = mapped_column(JSONType, nullable=True)
 
 
 class PolicyVersionRow(Base):

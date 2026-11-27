@@ -15,13 +15,16 @@
 
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass, field
 from typing import Any
 
 import httpx2 as httpx
 from joserfc.jwk import ECKey
 
+from mandatary.approvals import approval_payload, approver_assertion, kill_payload, sign_approval
 from mandatary.dpop import create_proof
+from mandatary.keys import public_jwk
 
 
 class GatewayError(Exception):
@@ -73,20 +76,40 @@ class AgentClient:
         self.task_token, self.corr_id = body["task_token"], body["corr_id"]
         return dict(body)
 
-    def invoke(self, tool: str, args: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-        """Invoke a tool. Returns the HTTP status and body; a 403 carries the deny decision."""
+    def _auth(self, method: str, url: str) -> dict[str, str]:
         if self.task_token is None:
             raise RuntimeError("start_task first")
+        return {
+            "Authorization": f"DPoP {self.task_token}",
+            "DPoP": create_proof(self.agent_key, method, url, access_token=self.task_token),
+        }
+
+    def invoke(self, tool: str, args: dict[str, Any], rationale: str | None = None) -> tuple[int, dict[str, Any]]:
+        """Invoke a tool. Returns the HTTP status and body.
+
+        200 carries the result, 403 a deny, 202 a suspended call awaiting approval: poll it with
+        :meth:`approval_status` or :meth:`wait`.
+        """
         url = self._url("/v1/invoke")
-        response = self.http.post(
-            url,
-            json={"tool": tool, "args": args},
-            headers={
-                "Authorization": f"DPoP {self.task_token}",
-                "DPoP": create_proof(self.agent_key, "POST", url, access_token=self.task_token),
-            },
-        )
+        body: dict[str, Any] = {"tool": tool, "args": args}
+        if rationale is not None:
+            body["rationale"] = rationale
+        response = self.http.post(url, json=body, headers=self._auth("POST", url))
         return response.status_code, dict(_json(response))
+
+    def approval_status(self, approval_id: str) -> tuple[int, dict[str, Any]]:
+        url = self._url(f"/v1/invoke/{approval_id}")
+        response = self.http.get(url, headers=self._auth("GET", url))
+        return response.status_code, dict(_json(response))
+
+    def wait(self, approval_id: str, timeout: float = 900.0, interval: float = 1.0) -> tuple[int, dict[str, Any]]:
+        """Poll a suspended call until it is resolved or ``timeout`` seconds pass."""
+        deadline = time.monotonic() + timeout
+        while True:
+            status, body = self.approval_status(approval_id)
+            if status != 200 or body.get("status") != "pending" or time.monotonic() >= deadline:
+                return status, body
+            time.sleep(interval)
 
 
 @dataclass
@@ -141,5 +164,71 @@ class AdminClient:
         """Dev identity adapter only: provision a workload credential bound to ``jwk``."""
         return str(self._request("POST", "/v1/dev/svid", 201, {"workload_id": workload_id, "jwk": jwk})["svid"])
 
+    def register_approver(self, sub: str, display_name: str, max_tier: int, jwk: dict[str, Any]) -> str:
+        body = {"sub": sub, "display_name": display_name, "max_tier": max_tier, "jwk": jwk}
+        return str(self._request("POST", "/v1/approvers", 201, body)["kid"])
+
+    def kill(self, corr_id: str, reason: str, expect: int = 200) -> dict[str, Any]:
+        """Revoke a running task as the operator (invariant 7)."""
+        return dict(self._request("POST", f"/v1/tasks/{corr_id}/kill", expect, {"reason": reason}))
+
     def evidence(self, corr_id: str) -> list[dict[str, Any]]:
         return list(self._request("GET", f"/v1/evidence/{corr_id}", 200)["events"])
+
+
+@dataclass
+class ApproverClient:
+    """What the console does, in Python: read the queue and sign decisions with the approver's key.
+
+    Methods that take ``expect`` return the response body when the status matches it and raise
+    :class:`GatewayError` otherwise.
+    """
+
+    base_url: str
+    sub: str
+    key: ECKey
+    http: httpx.Client = field(default_factory=lambda: httpx.Client(timeout=30.0))
+    audience: str | None = None
+
+    def _aud(self) -> str:
+        return (self.audience or self.base_url).rstrip("/")
+
+    def public_jwk(self) -> dict[str, Any]:
+        return public_jwk(self.key)
+
+    def _call(self, method: str, path: str, expect: int, body: Any = None, auth: bool = True) -> dict[str, Any]:
+        headers = {"Authorization": f"Bearer {approver_assertion(self.key, self.sub, self._aud())}"} if auth else {}
+        response = self.http.request(method, self.base_url.rstrip("/") + path, json=body, headers=headers)
+        payload = _json(response)
+        if response.status_code != expect:
+            raise GatewayError(response.status_code, payload)
+        return dict(payload)
+
+    def queue(self) -> list[dict[str, Any]]:
+        return list(self._call("GET", "/v1/approvals", 200)["approvals"])
+
+    def get(self, approval_id: str, expect: int = 200) -> dict[str, Any]:
+        return self._call("GET", f"/v1/approvals/{approval_id}", expect)
+
+    def submit(self, approval_id: str, signature: str, expect: int = 200) -> dict[str, Any]:
+        return self._call("POST", f"/v1/approvals/{approval_id}/decision", expect, {"signature": signature}, auth=False)
+
+    def decide(self, approval_id: str, decision: str, expect: int = 200) -> dict[str, Any]:
+        """Fetch the approval, sign ``decision`` over exactly what it shows, and submit it."""
+        response = self.http.get(
+            self.base_url.rstrip("/") + f"/v1/approvals/{approval_id}",
+            headers={"Authorization": f"Bearer {approver_assertion(self.key, self.sub, self._aud())}"},
+        )
+        entry = _json(response)
+        if response.status_code != 200:
+            if response.status_code == expect:
+                return dict(entry)
+            raise GatewayError(response.status_code, entry)
+        payload = approval_payload(entry, decision, self.sub, int(time.time()), self._aud())
+        return self.submit(approval_id, sign_approval(payload, self.key), expect)
+
+    def kill(self, corr_id: str, reason: str, expect: int = 200) -> dict[str, Any]:
+        signed = sign_approval(kill_payload(corr_id, reason, self.sub, int(time.time()), self._aud()), self.key)
+        return self._call(
+            "POST", f"/v1/tasks/{corr_id}/kill", expect, {"reason": reason, "signature": signed}, auth=False
+        )

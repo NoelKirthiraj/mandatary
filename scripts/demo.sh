@@ -3,8 +3,9 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # End to end with curl: enrol -> mandate -> token -> calls -> verify.
-# The calls show each milestone 2 outcome under the bank-ap-reconciler policy pack: a pack rule
-# denying, an allow, an escalation over 10,000 CAD and the mandate's spend limit denying.
+# The calls show each outcome under the bank-ap-reconciler policy pack: a pack rule denying, an
+# allow, a payment over 10,000 CAD suspended until an approver signs it, the mandate's spend limit
+# denying, and a kill that revokes the task so the agent's next call fails.
 #
 # Prerequisites: `docker compose up -d --wait`, plus curl and jq on the host. Crypto steps
 # (key generation, mandate signing, DPoP proofs) run in the compose `cli` container so nothing
@@ -120,18 +121,42 @@ invoke invoices.lookup '{"invoice_id":"INV-1001"}' 200 | jq -c '{decision: .deci
 step "9. Pay 1,250 CAD: allowed, and 1,250 of the 15,000 CAD limit is used"
 invoke payments.initiate '{"invoice_id":"INV-1001","amount_cad":"1250.00"}' 200 | show
 
-step "10. Pay 12,000 CAD: escalated, because payments over 10,000 CAD need a human approver"
-invoke payments.initiate '{"invoice_id":"INV-1002","amount_cad":"12000.00"}' 403 | show
+poll() {
+  local id="$1"
+  curl -fsS "${GATEWAY}/v1/invoke/${id}" -H "Authorization: DPoP ${TOKEN}" \
+    -H "DPoP: $(cli dev dpop --key "${KEYS}/agent-${RUN_ID}.jwk" --method GET --url "${GATEWAY}/v1/invoke/${id}" --token "$TOKEN")"
+}
 
-step "11. Pay 14,000 CAD: denied, it would take spend past the mandate's limit (deny outranks escalate)"
+step "10. Pay 12,000 CAD: suspended, because payments over 10,000 CAD need a human approver"
+SUSPENDED="$(invoke payments.initiate '{"invoice_id":"INV-1002","amount_cad":"12000.00"}' 202)"
+echo "$SUSPENDED" | jq -c '{status, rules: .decision.rules_fired, expires_at}'
+APPROVAL_ID="$(echo "$SUSPENDED" | jq -r .approval_id)"
+poll "$APPROVAL_ID" | jq -c '{agent_sees: .status}'
+
+step "11. An approver signs the approval (the console does this in the browser; here, the CLI)"
+APPROVER_JWK="$(cli dev keygen --out "${KEYS}/approver-${RUN_ID}.jwk")"
+post /v1/approvers "$(jq -nc --argjson k "$APPROVER_JWK" '{sub:"approver@example.ca", display_name:"AP Approver", max_tier:3, jwk:$k}')" \
+  "201 409" "${ADMIN[@]}" | jq -c '{approver: .sub, max_tier}'
+cli approver decide "$APPROVAL_ID" approved --key "${KEYS}/approver-${RUN_ID}.jwk" --sub approver@example.ca \
+  --gateway "${MANDATARY_VERIFY_URL:-http://gateway:8080}" --audience "$GATEWAY" | jq -c '{status, tool_status}'
+poll "$APPROVAL_ID" | jq -c '{agent_sees: .status, result: .result.data}'
+
+step "12. Pay 14,000 CAD: denied, it would take spend past the mandate's limit (deny outranks escalate)"
 DENIED="$(invoke payments.initiate '{"invoice_id":"INV-1003","amount_cad":"14000.00"}' 403)"
 echo "$DENIED" | show
 POLICY_VERSION="$(echo "$DENIED" | jq -r .decision.policy_version)"
 
-step "12. Every decision cites a stored policy version"
+step "13. Every decision cites a stored policy version"
 curl -fsS "${GATEWAY}/v1/policies/${POLICY_VERSION}" "${ADMIN[@]}" | jq -c '{version, name, files: (.files | keys)}'
 
-step "13. Verify the task's evidence chain independently of the gateway"
+step "14. The approver kills the task, without the agent's cooperation"
+cli approver kill "$CORR_ID" --reason "Demo: stop the task" --key "${KEYS}/approver-${RUN_ID}.jwk" \
+  --sub approver@example.ca --gateway "${MANDATARY_VERIFY_URL:-http://gateway:8080}" --audience "$GATEWAY" | jq -c .
+
+step "15. The agent's next call fails: its token is revoked"
+invoke invoices.lookup '{"invoice_id":"INV-1004"}' 401 | jq -c '{error}'
+
+step "16. Verify the task's evidence chain independently of the gateway"
 cli verify "$CORR_ID" --gateway "${MANDATARY_VERIFY_URL:-http://gateway:8080}" --admin-token "$ADMIN_TOKEN" -v
 
 printf '\n\033[1mDemo complete.\033[0m corr_id=%s\n' "$CORR_ID"

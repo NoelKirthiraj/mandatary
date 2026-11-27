@@ -47,7 +47,9 @@ from mandatary.canonical import digest_of
 Result = Literal["allow", "deny", "escalate"]
 EVALUATION_ERROR_RULE = "policy-evaluation-error"
 DEFAULT_DENY_RULE = "default-deny"
-CORE_FILES = ("core.cedar", "schema.cedarschema")
+CORE_FILES = ("core.cedar", "schema.cedarschema", "core-approval.json")
+PACK_APPROVAL_FILE = "approval.json"
+FALLBACKS = frozenset({"deny"})
 ARGUMENT_RULE_ID = "CORE-DENY-ARGUMENT-RULE"
 # Cedar decimals hold four fractional digits and about 9.2e14; amounts beyond this are invalid.
 MAX_AMOUNT = Decimal("900000000000000")
@@ -58,14 +60,39 @@ class PolicyLoadError(ValueError):
 
 
 @dataclass(frozen=True)
+class TierRule:
+    """How an escalation at one tier is handled."""
+
+    timeout_seconds: int
+    fallback: str
+    min_approver_tier: int
+
+
+@dataclass(frozen=True)
+class ApprovalPolicy:
+    """Per-tier timeout, fallback and approver tier, named by a mandate's approval_policy_ref."""
+
+    ref: str
+    tiers: dict[int, TierRule]
+
+    def routing_tier(self, effective_tier: int) -> int:
+        """Escalations are routed at the call's effective tier, but never below 3."""
+        return max(3, min(4, effective_tier))
+
+    def for_tier(self, tier: int) -> TierRule:
+        return self.tiers[self.routing_tier(tier)]
+
+
+@dataclass(frozen=True)
 class Policy:
-    """An immutable, versioned policy set: core plus one pack."""
+    """An immutable, versioned policy set: core plus one pack, with its approval policies."""
 
     name: str
     version: str
     files: dict[str, str] = field(compare=False)
     policy_set: Any = field(repr=False, compare=False)
     schema: Any = field(repr=False, compare=False)
+    approval_policies: dict[str, ApprovalPolicy] = field(default_factory=dict, compare=False)
 
 
 @dataclass(frozen=True)
@@ -120,6 +147,35 @@ def parse_amount(value: Any) -> Decimal | None:
 # Loading
 
 
+def _approval_policies(name: str, text: str, source: str) -> dict[str, ApprovalPolicy]:
+    try:
+        raw = json.loads(text)
+    except ValueError as exc:
+        raise PolicyLoadError(f"{name}: {source} is not valid JSON (approval policies): {exc}") from exc
+    if not isinstance(raw, dict):
+        raise PolicyLoadError(f"{name}: {source} must be an object of approval policies")
+    out: dict[str, ApprovalPolicy] = {}
+    for ref, tiers in raw.items():
+        where = f"{name}: approval policy {ref}"
+        if not isinstance(tiers, dict) or set(tiers) != {"3", "4"}:
+            raise PolicyLoadError(f"{where} must define tiers 3 and 4 exactly")
+        rules: dict[int, TierRule] = {}
+        for tier_key, rule in tiers.items():
+            tier = int(tier_key)
+            if not isinstance(rule, dict) or set(rule) != {"timeout_seconds", "fallback", "min_approver_tier"}:
+                raise PolicyLoadError(f"{where} tier {tier}: needs timeout_seconds, fallback and min_approver_tier")
+            timeout, fallback, minimum = rule["timeout_seconds"], rule["fallback"], rule["min_approver_tier"]
+            if isinstance(timeout, bool) or not isinstance(timeout, int) or timeout <= 0:
+                raise PolicyLoadError(f"{where} tier {tier}: timeout_seconds must be a positive integer")
+            if fallback not in FALLBACKS:
+                raise PolicyLoadError(f"{where} tier {tier}: fallback must be one of {sorted(FALLBACKS)}")
+            if isinstance(minimum, bool) or not isinstance(minimum, int) or not tier <= minimum <= 4:
+                raise PolicyLoadError(f"{where} tier {tier}: min_approver_tier must be from {tier} to 4")
+            rules[tier] = TierRule(timeout, fallback, minimum)
+        out[ref] = ApprovalPolicy(ref, rules)
+    return out
+
+
 def _core_files() -> dict[str, str]:
     package = resources.files("mandatary.policy")
     return {name: package.joinpath(name).read_text("utf-8") for name in CORE_FILES}
@@ -150,6 +206,13 @@ def _build(name: str, files: dict[str, str]) -> Policy:
             problems = [p.replace(f"`{position}`", f"`{rule_id}`") for p in problems]
         raise PolicyLoadError(f"{name}: policies do not validate against the Cedar schema: {problems}")
     parsed["staticPolicies"] = renamed
+    approval_policies = _approval_policies(name, files["core-approval.json"], "core-approval.json")
+    if PACK_APPROVAL_FILE in files:
+        added = _approval_policies(name, files[PACK_APPROVAL_FILE], PACK_APPROVAL_FILE)
+        clash = sorted(set(added) & set(approval_policies))
+        if clash:
+            raise PolicyLoadError(f"{name}: approval.json redefines core approval policies {clash}")
+        approval_policies.update(added)
     version = f"{name}@{digest_of(files)[7:19]}"
     return Policy(
         name=name,
@@ -157,6 +220,7 @@ def _build(name: str, files: dict[str, str]) -> Policy:
         files=dict(files),
         policy_set=cedarpy.PolicySet.from_json_str(json.dumps(parsed)),
         schema=cedarpy.Schema.from_str(schema_text),
+        approval_policies=approval_policies,
     )
 
 
@@ -175,6 +239,9 @@ def load_pack(directory: Path) -> Policy:
         if path.name in files:
             raise PolicyLoadError(f"{directory.name}: {path.name} would shadow a core file")
         files[path.name] = path.read_text("utf-8")
+    approval = directory / PACK_APPROVAL_FILE
+    if approval.is_file():
+        files[PACK_APPROVAL_FILE] = approval.read_text("utf-8")
     return _build(directory.name, files)
 
 
@@ -199,6 +266,11 @@ def resolve_pack(name_or_path: str) -> Policy:
 
 
 # Deciding
+
+
+def effective_tier(mandate: dict[str, Any], invocation: Invocation) -> int:
+    """The higher of the mandate's impact tier and the tool's."""
+    return max(int(mandate["impact_tier"]), invocation.impact_tier)
 
 
 def _decimal(value: Decimal) -> dict[str, Any]:
@@ -264,7 +336,7 @@ def _context(
             "state_changes": counters.state_changes + (1 if invocation.state_changing else 0),
         },
         "argument_rules": {"satisfied": not violations, "violations": violations},
-        "effective_tier": max(int(mandate["impact_tier"]), invocation.impact_tier),
+        "effective_tier": effective_tier(mandate, invocation),
         "risk": risk,
     }
 

@@ -28,6 +28,7 @@ from typing import Any
 import httpx2 as httpx
 
 from mandatary import mandate as mandate_mod
+from mandatary.client import ApproverClient, GatewayError
 from mandatary.dpop import create_proof
 from mandatary.evidence import verify_chain
 from mandatary.identity.dev import DevIdentityAdapter
@@ -76,6 +77,8 @@ def cmd_verify(args: argparse.Namespace) -> int:
         for event in events:
             decision = event.get("decision")
             suffix = f" {decision['result']} {','.join(decision['rules_fired'])}" if decision else ""
+            if approval := event.get("approval"):
+                suffix += f" {approval['result']} by {approval['approver']} (signed)"
             tool = event.get("action", {}).get("tool")
             print(f"  {event.get('seq'):>3} {event.get('type'):<16}{(' ' + tool) if tool else ''}{suffix}")
     if report.ok:
@@ -129,6 +132,30 @@ def cmd_config_digest(args: argparse.Namespace) -> int:
     return 0
 
 
+def _approver(args: argparse.Namespace) -> ApproverClient:
+    return ApproverClient(args.gateway, args.sub, _load_private(args.key), audience=args.audience or args.gateway)
+
+
+def cmd_approver_decide(args: argparse.Namespace) -> int:
+    try:
+        outcome = _approver(args).decide(args.approval_id, args.decision)
+    except GatewayError as exc:
+        print(json.dumps(exc.body))
+        return 1
+    print(json.dumps(outcome))
+    return 0
+
+
+def cmd_approver_kill(args: argparse.Namespace) -> int:
+    try:
+        outcome = _approver(args).kill(args.corr_id, args.reason)
+    except GatewayError as exc:
+        print(json.dumps(exc.body))
+        return 1
+    print(json.dumps(outcome))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     default_gateway = os.environ.get("MANDATARY_URL", "http://localhost:8080")
     default_key_dir = os.environ.get("MANDATARY_DEV_KEY_DIR", ".mandatary")
@@ -172,6 +199,23 @@ def build_parser() -> argparse.ArgumentParser:
     sign.add_argument("mandate", help="mandate JSON file, or - for stdin")
     sign.add_argument("--key", required=True)
     sign.set_defaults(func=cmd_sign_mandate)
+
+    approver = sub.add_parser("approver", help="sign approval decisions and kills, as the console does")
+    approver_sub = approver.add_subparsers(dest="approver_command", required=True)
+    for name, helptext in (("decide", "approve or reject a pending approval"), ("kill", "kill a running task")):
+        command = approver_sub.add_parser(name, help=helptext)
+        if name == "decide":
+            command.add_argument("approval_id")
+            command.add_argument("decision", choices=["approved", "rejected"])
+            command.set_defaults(func=cmd_approver_decide)
+        else:
+            command.add_argument("corr_id")
+            command.add_argument("--reason", required=True)
+            command.set_defaults(func=cmd_approver_kill)
+        command.add_argument("--key", required=True, help="the approver's private JWK file")
+        command.add_argument("--sub", required=True, help="the approver's identifier")
+        command.add_argument("--gateway", default=default_gateway)
+        command.add_argument("--audience", help="the gateway's public URL (its issuer), if it differs from --gateway")
 
     digest = sub.add_parser("config-digest", help="print the configuration digest of an agent config")
     digest.add_argument("config", help="config JSON file, or - for stdin")

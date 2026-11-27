@@ -23,6 +23,14 @@ jobs:
       - run: uv run ruff format --check .
       - run: uv run mypy
       - run: uv run pytest -q
+      - uses: actions/setup-node@v7.1.0
+        with:
+          node-version: 26
+          cache: npm
+          cache-dependency-path: console/package-lock.json
+      - name: console typecheck and tests
+        working-directory: console
+        run: npm ci && npm run typecheck && npm test
 
   stack:
     name: compose stack, demo, integration, examples
@@ -37,6 +45,12 @@ jobs:
       - run: docker compose up -d --build --wait
       - run: scripts/demo.sh
       - run: uv run pytest -m integration -q
+        env:
+          MANDATARY_URL: http://localhost:8080
+      - name: console end to end (Playwright)
+        run: |
+          uv run playwright install --with-deps chromium
+          uv run pytest -m e2e -q
         env:
           MANDATARY_URL: http://localhost:8080
       - name: examples/claude-agent-sdk (scripted runtime, real gateway)

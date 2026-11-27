@@ -15,15 +15,20 @@
 
 from __future__ import annotations
 
+import logging
 import secrets
-from collections.abc import Iterator
+import threading
+from collections.abc import AsyncIterator, Callable, Iterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from decimal import Decimal
+from datetime import datetime
+from pathlib import Path
 from typing import Annotated, Any
 
 import httpx2 as httpx
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.responses import JSONResponse
+from fastapi.staticfiles import StaticFiles
 from joserfc.jwk import ECKey
 from pydantic import BaseModel, Field
 from sqlalchemy import Engine
@@ -31,10 +36,12 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
 from mandatary import __version__, evidence
-from mandatary.canonical import digest_of, utc_now
+from mandatary.approvals import ApprovalSignatureError, signer_kid, verify_assertion
+from mandatary.canonical import utc_now
 from mandatary.config import Settings
 from mandatary.db import (
     AgentRow,
+    ApproverRow,
     Base,
     MandateRow,
     PolicyVersionRow,
@@ -44,6 +51,7 @@ from mandatary.db import (
     make_sessionmaker,
 )
 from mandatary.dpop import DPoPError, verify_proof
+from mandatary.execution import Subject, action_record, build_invocation, counters_of, execute
 from mandatary.identity import IdentityAdapter
 from mandatary.identity.dev import DevIdentityAdapter
 from mandatary.issuer import (
@@ -51,12 +59,14 @@ from mandatary.issuer import (
     IssuanceDenied,
     TokenInvalid,
     issue_task,
-    mint_tool_token,
     verify_task_token,
 )
-from mandatary.keys import load_admin_token, load_signing_key, public_jwk, thumbprint
-from mandatary.policy import Counters, Invocation, Policy, decide, parse_amount, resolve_pack
+from mandatary.keys import import_key, load_admin_token, load_signing_key, public_jwk, thumbprint
+from mandatary.policy import Policy, decide, resolve_pack
 from mandatary.registry import RegistryError, enrol_agent, register_principal_key, register_tool
+from mandatary.signoff import Signoff, SignoffError
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -68,6 +78,12 @@ class GatewayState:
     identity: IdentityAdapter
     policy: Policy
     tool_client: httpx.Client
+    signoff: Signoff
+
+    def sweep_expired_approvals(self) -> int:
+        """Resolve every pending approval past its deadline to its fallback. Returns how many."""
+        with self.sessions() as session:
+            return self.signoff.sweep(session)
 
 
 def _error(status: int, rule: str, message: str, corr_id: str | None = None) -> HTTPException:
@@ -75,11 +91,6 @@ def _error(status: int, rule: str, message: str, corr_id: str | None = None) -> 
     if corr_id:
         detail["corr_id"] = corr_id
     return HTTPException(status_code=status, detail=detail)
-
-
-def redact(args: dict[str, Any]) -> dict[str, Any]:
-    """Redacted projection of arguments: names and value types, never values (whitepaper 7.5)."""
-    return {key: type(value).__name__ for key, value in sorted(args.items())}
 
 
 def _state(request: Request) -> GatewayState:
@@ -112,6 +123,24 @@ class TaskRequest(BaseModel):
 class InvokeRequest(BaseModel):
     tool: str
     args: dict[str, Any] = Field(default_factory=dict)
+    # The agent's stated reason, shown to an approver if the call escalates. Never a credential.
+    rationale: str | None = Field(default=None, max_length=4000)
+
+
+class ApproverRegistration(BaseModel):
+    sub: str = Field(min_length=1)
+    display_name: str = Field(min_length=1)
+    max_tier: int = Field(ge=3, le=4, strict=True)
+    jwk: dict[str, Any]
+
+
+class SignedDecision(BaseModel):
+    signature: str
+
+
+class KillRequest(BaseModel):
+    reason: str = Field(min_length=1, max_length=1000)
+    signature: str | None = None
 
 
 class ToolRegistration(BaseModel):
@@ -142,6 +171,7 @@ def create_app(
     engine: Engine | None = None,
     tool_client: httpx.Client | None = None,
     create_tables: bool | None = None,
+    clock: Callable[[], datetime] = utc_now,
 ) -> FastAPI:
     settings = settings or Settings()
     engine = engine or make_engine(settings.database_url)
@@ -153,17 +183,41 @@ def create_app(
     dev_identity = DevIdentityAdapter.from_dir(settings.dev_key_dir)
     policy = resolve_pack(settings.policy_pack)
     _record_policy_version(make_sessionmaker(engine), policy)
+    signing_key = load_signing_key(settings.signing_key, settings.dev_key_dir)
+    tools_http = tool_client or httpx.Client(timeout=settings.tool_timeout_seconds)
     state = GatewayState(
         settings=settings,
         sessions=make_sessionmaker(engine),
-        signing_key=load_signing_key(settings.signing_key, settings.dev_key_dir),
+        signing_key=signing_key,
         admin_token=load_admin_token(settings.admin_token, settings.dev_key_dir),
         identity=dev_identity,
         policy=policy,
-        tool_client=tool_client or httpx.Client(timeout=settings.tool_timeout_seconds),
+        tool_client=tools_http,
+        signoff=Signoff(settings, signing_key, policy, tools_http, clock),
     )
-    app = FastAPI(title="Mandatary gateway", version=__version__)
+
+    @asynccontextmanager
+    async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+        stop = threading.Event()
+
+        def sweep_forever() -> None:
+            while not stop.wait(settings.approval_sweep_seconds):
+                try:
+                    state.sweep_expired_approvals()
+                except Exception:  # keep sweeping; the next pass retries
+                    logger.exception("approval sweep failed")
+
+        sweeper = threading.Thread(target=sweep_forever, name="approval-sweeper", daemon=True)
+        if settings.approval_sweep_seconds > 0:
+            sweeper.start()
+        yield
+        stop.set()
+
+    app = FastAPI(title="Mandatary gateway", version=__version__, lifespan=lifespan)
     app.state.gateway = state
+    console = console_dir(settings)
+    if console is not None:
+        app.mount("/console", StaticFiles(directory=console, html=True), name="console")
 
     @app.exception_handler(HTTPException)
     async def _http_error(_: Request, exc: HTTPException) -> JSONResponse:
@@ -251,6 +305,7 @@ def create_app(
                 dpop_proof=dpop,
                 config_digest=body.config_digest,
                 request_url=url_for("/v1/tasks"),
+                approval_policies=state.policy.approval_policies.keys(),
             )
         except IssuanceDenied as exc:
             raise _error(403, exc.rule, str(exc), exc.corr_id) from exc
@@ -261,13 +316,13 @@ def create_app(
             "corr_id": issued.corr_id,
         }
 
-    @app.post("/v1/invoke")
-    def post_invoke(
-        body: InvokeRequest,
-        session: DB,
-        authorization: Annotated[str | None, Header()] = None,
-        dpop: Annotated[str | None, Header()] = None,
-    ) -> JSONResponse:
+    def authenticate_agent(
+        session: Session, authorization: str | None, dpop: str | None, method: str, path: str, *, active: bool
+    ) -> tuple[dict[str, Any], TaskRow, Callable[[int, str, str], HTTPException]]:
+        """Verify the task token and its DPoP proof; return the claims, the locked task and a refuser.
+
+        Refusals after the token verifies are recorded in the task's correlation (ADR 0001).
+        """
         scheme, _, token = (authorization or "").partition(" ")
         if scheme != "DPoP" or not token or not dpop:
             raise _error(401, "task-token-invalid", "Authorization: DPoP <task token> and a DPoP proof are required")
@@ -275,95 +330,190 @@ def create_app(
             claims = verify_task_token(token, state.signing_key, settings)
         except TokenInvalid as exc:
             raise _error(401, exc.rule, str(exc)) from exc
-        corr_id, agent_id = claims["corr_id"], claims["client_id"]
-        common: dict[str, Any] = {
-            "principal_sub": claims["sub"],
-            "mandate_id": claims["mandate_id"],
-            "depth": claims["depth"],
-        }
+        subject = Subject(claims["corr_id"], claims["client_id"], claims["sub"], claims["mandate_id"], claims["depth"])
 
         def refuse(status: int, rule: str, message: str) -> HTTPException:
             evidence.append(
                 session,
-                corr_id,
+                subject.corr_id,
                 "decision",
-                agent_id,
-                **common,
+                subject.agent_id,
+                **subject.common(),
                 decision={"result": "deny", "policy_version": ISSUER_CHECKS_VERSION, "rules_fired": [rule]},
             )
             session.commit()
-            return _error(status, rule, message, corr_id)
+            return _error(status, rule, message, subject.corr_id)
 
         # Lock the task row: limit counters are read, decided on and updated in one transaction,
         # so concurrent calls cannot both spend the same remaining budget.
-        task = session.get(TaskRow, corr_id, with_for_update=True)
-        if task is None or task.token_jti != claims["jti"] or task.state != "active":
+        task = session.get(TaskRow, subject.corr_id, with_for_update=True)
+        if task is None or task.token_jti != claims["jti"] or (active and task.state != "active"):
             raise refuse(401, "task-not-active", "the task for this token is not active")
         try:
-            jkt = verify_proof(dpop, "POST", url_for("/v1/invoke"), settings.dpop_max_age_seconds, access_token=token)
+            jkt = verify_proof(dpop, method, url_for(path), settings.dpop_max_age_seconds, access_token=token)
         except DPoPError as exc:
             raise refuse(401, exc.rule, str(exc)) from exc
         if jkt != claims["cnf"]["jkt"] or jkt != task.jkt:
             raise refuse(401, "token-sender-mismatch", "DPoP key is not the key this task token is bound to")
-        agent = session.get(AgentRow, agent_id)
-        mandate_row = session.get(MandateRow, claims["mandate_id"])
+        return claims, task, refuse
+
+    @app.post("/v1/invoke")
+    def post_invoke(
+        body: InvokeRequest,
+        session: DB,
+        authorization: Annotated[str | None, Header()] = None,
+        dpop: Annotated[str | None, Header()] = None,
+    ) -> JSONResponse:
+        claims, task, refuse = authenticate_agent(session, authorization, dpop, "POST", "/v1/invoke", active=True)
+        subject = Subject(claims["corr_id"], claims["client_id"], claims["sub"], claims["mandate_id"], claims["depth"])
+        agent = session.get(AgentRow, subject.agent_id)
+        mandate_row = session.get(MandateRow, subject.mandate_id)
         if agent is None or mandate_row is None or mandate_row.mandate_hash != claims["mandate_hash"]:
             raise refuse(401, "task-token-invalid", "token does not match an accepted mandate and registered agent")
         if agent.config_digest != claims["config_digest"] or agent.record["lifecycle_state"] != "approved":
             raise refuse(403, "agent-config-changed", "agent registration changed since the token was issued")
 
         tool = session.get(ToolRow, body.tool)
-        # An unregistered tool is never in a mandate; the conservative attributes only matter if it were.
-        invocation = Invocation(
-            tool=body.tool,
-            action=tool.action if tool else "unknown",
-            args=body.args,
-            impact_tier=tool.impact_tier if tool else 4,
-            state_changing=tool.state_changing if tool else True,
-            spend_arg=tool.spend_arg if tool else None,
-        )
-        args_digest = digest_of(body.args)
-        action_record = {"tool": body.tool, "args_digest": args_digest, "args_redacted": redact(body.args)}
-        counters = Counters(
-            calls=task.calls,
-            spend_cad=Decimal(task.spend_cents) / 100,
-            state_changes=task.state_changes,
-            tools_used=frozenset(task.tools_used),
-        )
-        decision = decide(mandate_row.mandate, agent.record, invocation, counters, {}, state.policy)
-        # Evidence before effect (invariant 3): the call, the decision and, on allow, the exchange
-        # are committed before the tool is contacted or the agent hears the outcome.
-        evidence.append(session, corr_id, "tool_call", agent_id, **common, action=action_record)
+        invocation = build_invocation(body.tool, tool, body.args)
+        record = action_record(body.tool, body.args)
+        decision = decide(mandate_row.mandate, agent.record, invocation, counters_of(task), {}, state.policy)
+        # Evidence before effect (invariant 3): the call and its decision are recorded before the
+        # tool is contacted, the call is suspended, or the agent hears the outcome.
+        evidence.append(session, subject.corr_id, "tool_call", subject.agent_id, **subject.common(), action=record)
         evidence.append(
-            session, corr_id, "decision", agent_id, **common, action=action_record, decision=decision.as_evidence()
+            session,
+            subject.corr_id,
+            "decision",
+            subject.agent_id,
+            **subject.common(),
+            action=record,
+            decision=decision.as_evidence(),
         )
-        if decision.result != "allow" or tool is None:
-            # Denied and escalated calls consume no limit.
+        content: dict[str, Any] = {"corr_id": subject.corr_id, "decision": decision.as_evidence()}
+        if decision.result == "escalate" and tool is not None:
+            approval = state.signoff.open(
+                session,
+                subject=subject,
+                mandate=mandate_row.mandate,
+                invocation=invocation,
+                decision=decision,
+                rationale=body.rationale,
+            )
             session.commit()
-            content: dict[str, Any] = {"corr_id": corr_id, "decision": decision.as_evidence()}
-            if decision.result == "escalate":
-                content["message"] = "human approval required; the approval service arrives with milestone 3"
+            return JSONResponse(status_code=202, content=state.signoff.outcome(approval))
+        if decision.result != "allow" or tool is None:
+            session.commit()  # denied calls consume no limit
             return JSONResponse(status_code=403, content=content)
-        task.calls += 1
-        if invocation.state_changing:
-            task.state_changes += 1
-        if invocation.spend_arg is not None:
-            amount = parse_amount(body.args.get(invocation.spend_arg))
-            task.spend_cents += int((amount or Decimal(0)) * 100)
-        task.tools_used = sorted({*task.tools_used, body.tool})
-        tool_token, _ = mint_tool_token(
-            state.signing_key, settings, claims, audience=tool.audience, action=tool.action, args_digest=args_digest
+        status, payload = execute(
+            session,
+            settings=settings,
+            signing_key=state.signing_key,
+            tool_client=state.tool_client,
+            subject=subject,
+            task=task,
+            tool=tool,
+            invocation=invocation,
         )
-        evidence.append(session, corr_id, "token_exchanged", agent_id, **common, action=action_record)
-        session.commit()
-
-        status, payload = _call_tool(state.tool_client, tool, tool_token, body.args)
-        evidence.append(session, corr_id, "tool_result", agent_id, **common, action=action_record)
-        session.commit()
         return JSONResponse(
             status_code=200 if status == "ok" else 502,
-            content={"corr_id": corr_id, "decision": decision.as_evidence(), "tool_status": status, "result": payload},
+            content={**content, "tool_status": status, "result": payload},
         )
+
+    @app.get("/v1/invoke/{approval_id}")
+    def get_invoke(
+        approval_id: str,
+        session: DB,
+        authorization: Annotated[str | None, Header()] = None,
+        dpop: Annotated[str | None, Header()] = None,
+    ) -> dict[str, Any]:
+        """The agent polls a suspended call. Its own task's approvals only."""
+        claims, _, _ = authenticate_agent(
+            session, authorization, dpop, "GET", f"/v1/invoke/{approval_id}", active=False
+        )
+        try:
+            row = state.signoff.lock(session, approval_id)
+        except SignoffError as exc:
+            raise _error(exc.status, exc.rule, str(exc)) from exc
+        if row.corr_id != claims["corr_id"]:
+            raise _error(404, "approval-unknown", approval_id)
+        session.commit()
+        return state.signoff.outcome(row)
+
+    def approver_from(session: Session, authorization: str | None) -> ApproverRow:
+        scheme, _, assertion = (authorization or "").partition(" ")
+        if scheme != "Bearer" or not assertion:
+            raise _error(401, "approver-unauthenticated", "an approver assertion is required")
+        try:
+            approver = session.get(ApproverRow, signer_kid(assertion))
+            if approver is None:
+                raise ApprovalSignatureError("approver-unauthenticated", "the key is not a registered approver's")
+            verify_assertion(assertion, import_key(approver.jwk), approver.sub, settings.issuer)
+        except ApprovalSignatureError as exc:
+            raise _error(401, exc.rule, str(exc)) from exc
+        return approver
+
+    @app.post("/v1/approvers", status_code=201)
+    def post_approver(body: ApproverRegistration, session: DB, _: Admin) -> dict[str, Any]:
+        if "d" in body.jwk:
+            raise _error(422, "approver-key-invalid", "submit the public key only")
+        try:
+            key = import_key(body.jwk)
+        except ValueError as exc:
+            raise _error(422, "approver-key-invalid", str(exc)) from exc
+        kid = str(key.kid)
+        if session.get(ApproverRow, kid) is not None:
+            raise _error(409, "approver-exists", f"key {kid} is already registered")
+        session.add(
+            ApproverRow(
+                kid=kid,
+                sub=body.sub,
+                display_name=body.display_name,
+                max_tier=body.max_tier,
+                jwk=public_jwk(key),
+                created_at=utc_now(),
+            )
+        )
+        session.commit()
+        return {"kid": kid, "sub": body.sub, "max_tier": body.max_tier}
+
+    @app.get("/v1/approvals")
+    def get_approvals(session: DB, authorization: Annotated[str | None, Header()] = None) -> dict[str, Any]:
+        approver = approver_from(session, authorization)
+        return {"approvals": state.signoff.queue(session, approver)}
+
+    @app.get("/v1/approvals/{approval_id}")
+    def get_approval(
+        approval_id: str, session: DB, authorization: Annotated[str | None, Header()] = None
+    ) -> dict[str, Any]:
+        approver = approver_from(session, authorization)
+        try:
+            row = state.signoff.lock(session, approval_id)
+        except SignoffError as exc:
+            raise _error(exc.status, exc.rule, str(exc)) from exc
+        session.commit()
+        if approver.max_tier < row.min_approver_tier:
+            raise _error(403, "approver-tier-insufficient", "this approval is routed to a higher tier")
+        return state.signoff.entry(session, row, with_evidence=True)
+
+    @app.post("/v1/approvals/{approval_id}/decision")
+    def post_decision(approval_id: str, body: SignedDecision, session: DB) -> dict[str, Any]:
+        """Resolve an approval. The signature is the credential: only a registered approver's key works."""
+        try:
+            return state.signoff.decide(session, approval_id, body.signature)
+        except SignoffError as exc:
+            raise _error(exc.status, exc.rule, str(exc)) from exc
+
+    @app.post("/v1/tasks/{corr_id}/kill")
+    def post_kill(
+        corr_id: str, body: KillRequest, session: DB, authorization: Annotated[str | None, Header()] = None
+    ) -> dict[str, Any]:
+        """Revoke a running task (invariant 7): the admin, or an approver's signed kill."""
+        expected = f"Bearer {state.admin_token}"
+        admin = authorization is not None and secrets.compare_digest(authorization.encode(), expected.encode())
+        try:
+            return state.signoff.kill(session, corr_id, body.reason, body.signature, admin)
+        except SignoffError as exc:
+            raise _error(exc.status, exc.rule, str(exc)) from exc
 
     @app.get("/v1/policies/{version}")
     def get_policy(version: str, session: DB, _: Admin) -> dict[str, Any]:
@@ -382,6 +532,17 @@ def create_app(
     return app
 
 
+def console_dir(settings: Settings) -> Path | None:
+    """The built console (console/dist), if present. The gateway serves it at /console."""
+    if settings.console_dir is not None:
+        return settings.console_dir if settings.console_dir.is_dir() else None
+    for parent in Path(__file__).resolve().parents:
+        candidate = parent / "console" / "dist"
+        if (candidate / "index.html").is_file():
+            return candidate
+    return None
+
+
 def _record_policy_version(sessions: sessionmaker[Any], policy: Policy) -> None:
     """Store the policy text under its version before any decision can cite it."""
     with sessions() as session:
@@ -395,20 +556,3 @@ def _record_policy_version(sessions: sessionmaker[Any], policy: Policy) -> None:
                 session.commit()
             except IntegrityError:
                 session.rollback()  # another gateway process recorded it first
-
-
-def _call_tool(client: httpx.Client, tool: ToolRow, tool_token: str, args: dict[str, Any]) -> tuple[str, Any]:
-    """Call a tool with its exchanged token. The task token is not available here by design."""
-    try:
-        response = client.post(
-            tool.endpoint,
-            json={"action": tool.action, "args": args},
-            headers={"Authorization": f"Bearer {tool_token}"},
-        )
-    except httpx.HTTPError as exc:
-        return "error", {"error": "tool-unreachable", "message": str(exc)}
-    try:
-        payload: Any = response.json()
-    except ValueError:
-        payload = {"error": "tool-response-not-json"}
-    return ("ok" if response.is_success else "error"), payload

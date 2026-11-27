@@ -1,0 +1,400 @@
+# Copyright 2026 Noel Kirthiraj
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Human sign-off service (whitepaper 5.4, 6.6, 6.7; invariants 6 and 7).
+
+- An escalated call becomes a pending approval, routed by tier, with a deadline from the
+  mandate's approval policy. The agent hears 202 and polls.
+- An approver's signed decision resolves it. On approval the gateway re-checks the policy
+  against the task's current counters and, unless that now denies, executes the exact call.
+- A pending approval past its deadline resolves to its fallback, deny, by a gateway-signed event.
+- Kill revokes a running task from outside the agent and resolves its pending approvals.
+
+Every resolution is an ``approval`` evidence event carrying a signature, written before the
+state it records changes. A signed attempt that is refused (wrong call, stale, insufficient
+tier, self-approval) is recorded as a ``decision`` event labelled ``approval-checks@m3``.
+"""
+
+from __future__ import annotations
+
+import time
+import uuid
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from decimal import Decimal
+from typing import Any
+
+import httpx2 as httpx
+from joserfc.jwk import ECKey
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from mandatary import evidence
+from mandatary.approvals import (
+    ADMIN_APPROVER,
+    TIMEOUT_APPROVER,
+    ApprovalSignatureError,
+    approval_payload,
+    check_fresh,
+    kill_payload,
+    sign_approval,
+    signer_kid,
+    verify_signed_payload,
+)
+from mandatary.canonical import isoformat
+from mandatary.config import Settings
+from mandatary.db import AgentRow, ApprovalRow, ApproverRow, MandateRow, TaskRow, ToolRow
+from mandatary.execution import Subject, action_record, aware, build_invocation, counters_of, execute
+from mandatary.keys import import_key
+from mandatary.policy import Decision, Invocation, Policy, decide, effective_tier, parse_amount
+
+APPROVAL_CHECKS_VERSION = "approval-checks@m3"
+
+
+class SignoffError(Exception):
+    def __init__(self, status: int, rule: str, message: str) -> None:
+        super().__init__(message)
+        self.status = status
+        self.rule = rule
+
+
+@dataclass
+class Signoff:
+    settings: Settings
+    signing_key: ECKey
+    policy: Policy
+    tool_client: httpx.Client
+    clock: Callable[[], datetime]
+
+    # Opening
+
+    def open(
+        self,
+        session: Session,
+        *,
+        subject: Subject,
+        mandate: dict[str, Any],
+        invocation: Invocation,
+        decision: Decision,
+        rationale: str | None,
+    ) -> ApprovalRow:
+        """Record the escalation and suspend the call. The caller commits."""
+        approval_policy = self.policy.approval_policies[mandate["approval_policy_ref"]]
+        tier = approval_policy.routing_tier(effective_tier(mandate, invocation))
+        rule = approval_policy.for_tier(tier)
+        now = self.clock()
+        row = ApprovalRow(
+            approval_id=str(uuid.uuid4()),
+            corr_id=subject.corr_id,
+            mandate_id=subject.mandate_id,
+            agent_id=subject.agent_id,
+            principal_sub=subject.principal_sub,
+            tool=invocation.tool,
+            args=invocation.args,
+            args_digest=action_record(invocation.tool, invocation.args)["args_digest"],
+            rationale=rationale,
+            decision=decision.as_evidence(),
+            tier=tier,
+            min_approver_tier=rule.min_approver_tier,
+            approval_policy_ref=approval_policy.ref,
+            status="pending",
+            created_at=now,
+            expires_at=now + timedelta(seconds=rule.timeout_seconds),
+        )
+        evidence.append(
+            session,
+            subject.corr_id,
+            "escalation",
+            subject.agent_id,
+            **subject.common(),
+            action=action_record(invocation.tool, invocation.args),
+            decision=decision.as_evidence(),
+        )
+        session.add(row)
+        return row
+
+    # Reading
+
+    def lock(self, session: Session, approval_id: str) -> ApprovalRow:
+        row = session.get(ApprovalRow, approval_id, with_for_update=True)
+        if row is None:
+            raise SignoffError(404, "approval-unknown", approval_id)
+        self.expire_if_due(session, row)
+        return row
+
+    def entry(self, session: Session, row: ApprovalRow, *, with_evidence: bool) -> dict[str, Any]:
+        """What an approver is shown: mandate, proposed call, rationale, policy evaluation,
+        evidence to this point and the projected state change."""
+        mandate = session.get(MandateRow, row.mandate_id)
+        agent = session.get(AgentRow, row.agent_id)
+        task = session.get(TaskRow, row.corr_id)
+        tool = session.get(ToolRow, row.tool)
+        assert mandate is not None and agent is not None and task is not None
+        out: dict[str, Any] = {
+            "approval_id": row.approval_id,
+            "corr_id": row.corr_id,
+            "status": row.status,
+            "tier": row.tier,
+            "approval_policy_ref": row.approval_policy_ref,
+            "created_at": isoformat(aware(row.created_at)),
+            "expires_at": isoformat(aware(row.expires_at)),
+            "agent": {k: agent.record[k] for k in ("agent_id", "display_name", "owner", "purpose", "risk_tier")},
+            "mandate": mandate.mandate,
+            "action": {"tool": row.tool, "args": row.args},
+            "args_digest": row.args_digest,
+            "rationale": row.rationale,
+            "decision": row.decision,
+            "projection": _projection(task, mandate.mandate, build_invocation(row.tool, tool, row.args)),
+        }
+        if row.resolution:
+            out["resolution"] = {k: v for k, v in row.resolution.items() if k != "result"}
+        if with_evidence:
+            out["evidence"] = evidence.events_for(session, row.corr_id)
+        return out
+
+    def outcome(self, row: ApprovalRow) -> dict[str, Any]:
+        """What the agent is told when it polls."""
+        out: dict[str, Any] = {
+            "approval_id": row.approval_id,
+            "corr_id": row.corr_id,
+            "status": row.status,
+            "decision": row.decision,
+            "expires_at": isoformat(aware(row.expires_at)),
+        }
+        resolution = row.resolution or {}
+        if "decision" in resolution:
+            out["decision"] = resolution["decision"]
+        for key in ("tool_status", "result"):
+            if key in resolution:
+                out[key] = resolution[key]
+        return out
+
+    def queue(self, session: Session, approver: ApproverRow) -> list[dict[str, Any]]:
+        self.sweep(session)
+        rows = session.scalars(
+            select(ApprovalRow)
+            .where(ApprovalRow.status == "pending", ApprovalRow.min_approver_tier <= approver.max_tier)
+            .order_by(ApprovalRow.created_at)
+        )
+        return [self.entry(session, row, with_evidence=False) for row in rows]
+
+    # Timeouts
+
+    def expire_if_due(self, session: Session, row: ApprovalRow) -> bool:
+        if row.status != "pending" or aware(row.expires_at) > self.clock():
+            return False
+        payload = approval_payload(
+            self._entry_for_signing(row), "timeout", TIMEOUT_APPROVER, int(time.time()), self.settings.issuer
+        )
+        self._resolve(session, row, "timeout", TIMEOUT_APPROVER, sign_approval(payload, self.signing_key))
+        return True
+
+    def sweep(self, session: Session) -> int:
+        due = session.scalars(
+            select(ApprovalRow.approval_id).where(
+                ApprovalRow.status == "pending", ApprovalRow.expires_at <= self.clock()
+            )
+        ).all()
+        count = 0
+        for approval_id in due:
+            row = session.get(ApprovalRow, approval_id, with_for_update=True)
+            if row is not None and self.expire_if_due(session, row):
+                count += 1
+        session.commit()
+        return count
+
+    # Deciding
+
+    def decide(self, session: Session, approval_id: str, signature: str) -> dict[str, Any]:
+        approver = self._approver_for(session, signature)
+        try:
+            payload = verify_signed_payload(signature, import_key(approver.jwk))
+        except ApprovalSignatureError as exc:
+            raise SignoffError(401, exc.rule, str(exc)) from exc
+        row = self.lock(session, approval_id)
+        if row.status != "pending":
+            session.commit()  # keep a timeout resolved just now
+            raise SignoffError(409, "approval-not-pending", f"approval is {row.status}")
+        verdict = payload.get("decision")
+        expected = approval_payload(
+            self._entry_for_signing(row), str(verdict), approver.sub, payload.get("iat", 0), self.settings.issuer
+        )
+        if verdict not in ("approved", "rejected") or payload != expected:
+            self._refuse(session, row, "approval-payload-mismatch")
+        try:
+            check_fresh(payload)
+        except ApprovalSignatureError:
+            self._refuse(session, row, "approval-stale")
+        if approver.max_tier < row.min_approver_tier:
+            self._refuse(session, row, "approver-tier-insufficient")
+        if approver.sub == row.principal_sub:
+            self._refuse(session, row, "approver-is-principal")
+
+        self._resolve(session, row, str(verdict), approver.sub, signature)
+        if verdict == "rejected":
+            session.commit()
+            return self.outcome(row)
+        return self._execute_approved(session, row)
+
+    def _execute_approved(self, session: Session, row: ApprovalRow) -> dict[str, Any]:
+        task = session.get(TaskRow, row.corr_id, with_for_update=True)
+        mandate = session.get(MandateRow, row.mandate_id)
+        agent = session.get(AgentRow, row.agent_id)
+        tool = session.get(ToolRow, row.tool)
+        assert task is not None and mandate is not None and agent is not None
+        subject = Subject(row.corr_id, row.agent_id, row.principal_sub, row.mandate_id, 0)
+        invocation = build_invocation(row.tool, tool, row.args)
+        recheck = decide(mandate.mandate, agent.record, invocation, counters_of(task), {}, self.policy)
+        if recheck.result == "deny" or tool is None or task.state != "active":
+            # Approval never overrides a deny: record the re-check that refused it.
+            evidence.append(
+                session,
+                row.corr_id,
+                "decision",
+                row.agent_id,
+                **subject.common(),
+                action=action_record(row.tool, row.args),
+                decision=recheck.as_evidence(),
+            )
+            row.status = "denied"
+            row.resolution = {**(row.resolution or {}), "decision": recheck.as_evidence()}
+            session.commit()
+            return self.outcome(row)
+        status, result = execute(
+            session,
+            settings=self.settings,
+            signing_key=self.signing_key,
+            tool_client=self.tool_client,
+            subject=subject,
+            task=task,
+            tool=tool,
+            invocation=invocation,
+        )
+        row.resolution = {**(row.resolution or {}), "tool_status": status, "result": result}
+        session.commit()
+        return self.outcome(row)
+
+    # Kill
+
+    def kill(self, session: Session, corr_id: str, reason: str, signature: str | None, admin: bool) -> dict[str, Any]:
+        if admin:
+            actor = ADMIN_APPROVER
+            sig = sign_approval(
+                kill_payload(corr_id, reason, actor, int(time.time()), self.settings.issuer), self.signing_key
+            )
+        else:
+            if not signature:
+                raise SignoffError(401, "approver-unauthenticated", "an admin token or a signed kill is required")
+            approver = self._approver_for(session, signature)
+            try:
+                payload = verify_signed_payload(signature, import_key(approver.jwk))
+                check_fresh(payload)
+            except ApprovalSignatureError as exc:
+                raise SignoffError(401 if exc.rule == "approver-unauthenticated" else 403, exc.rule, str(exc)) from exc
+            if payload != kill_payload(corr_id, reason, approver.sub, payload.get("iat", 0), self.settings.issuer):
+                raise SignoffError(403, "approval-payload-mismatch", "the signed kill names a different task or reason")
+            actor, sig = approver.sub, signature
+        task = session.get(TaskRow, corr_id, with_for_update=True)
+        if task is None:
+            raise SignoffError(404, "correlation-unknown", corr_id)
+        if task.state != "active":
+            raise SignoffError(409, "task-not-active", f"task is {task.state}")
+        mandate = session.get(MandateRow, task.mandate_id)
+        assert mandate is not None
+        subject = Subject(corr_id, task.agent_id, mandate.mandate["principal"]["sub"], task.mandate_id, 0)
+        killed = {"approver": actor, "result": "killed", "ts": isoformat(self.clock()), "sig": sig}
+        # Evidence first, then the revocation takes effect (invariants 3 and 7).
+        evidence.append(session, corr_id, "revocation", task.agent_id, **subject.common(), approval=killed)
+        task.state = "killed"
+        pending = session.scalars(
+            select(ApprovalRow).where(ApprovalRow.corr_id == corr_id, ApprovalRow.status == "pending")
+        ).all()
+        for row in pending:
+            self._resolve(session, row, "killed", actor, sig)
+        session.commit()
+        return {"corr_id": corr_id, "state": task.state, "killed_by": actor, "approvals_killed": len(pending)}
+
+    # Internals
+
+    def _approver_for(self, session: Session, signature: str) -> ApproverRow:
+        try:
+            kid = signer_kid(signature)
+        except ApprovalSignatureError as exc:
+            raise SignoffError(401, exc.rule, str(exc)) from exc
+        approver = session.get(ApproverRow, kid)
+        if approver is None:
+            raise SignoffError(401, "approver-unauthenticated", "the signing key is not a registered approver's")
+        return approver
+
+    def _entry_for_signing(self, row: ApprovalRow) -> dict[str, Any]:
+        return {
+            "approval_id": row.approval_id,
+            "corr_id": row.corr_id,
+            "mandate": {"mandate_id": row.mandate_id},
+            "action": {"tool": row.tool},
+            "args_digest": row.args_digest,
+        }
+
+    def _resolve(self, session: Session, row: ApprovalRow, result: str, approver: str, sig: str) -> None:
+        now = self.clock()
+        block = {"approver": approver, "result": result, "ts": isoformat(now), "sig": sig}
+        evidence.append(
+            session,
+            row.corr_id,
+            "approval",
+            row.agent_id,
+            principal_sub=row.principal_sub,
+            mandate_id=row.mandate_id,
+            depth=0,
+            action=action_record(row.tool, row.args),
+            approval=block,
+        )
+        row.status = result
+        row.resolved_at = now
+        row.resolution = {"approver": approver, "result_by": result}
+
+    def _refuse(self, session: Session, row: ApprovalRow, rule: str) -> None:
+        evidence.append(
+            session,
+            row.corr_id,
+            "decision",
+            row.agent_id,
+            principal_sub=row.principal_sub,
+            mandate_id=row.mandate_id,
+            depth=0,
+            action=action_record(row.tool, row.args),
+            decision={"result": "deny", "policy_version": APPROVAL_CHECKS_VERSION, "rules_fired": [rule]},
+        )
+        session.commit()
+        raise SignoffError(403, rule, f"approval refused: {rule}")
+
+
+def _projection(task: TaskRow, mandate: dict[str, Any], invocation: Invocation) -> dict[str, Any]:
+    limits = mandate.get("limits") or {}
+    spend_before = Decimal(task.spend_cents) / 100
+    amount = parse_amount(invocation.args.get(invocation.spend_arg)) if invocation.spend_arg else Decimal(0)
+    spend_after = spend_before + (amount or Decimal(0))
+
+    def limit(key: str) -> Any:
+        return str(limits[key]) if key == "max_spend_cad" and key in limits else limits.get(key)
+
+    return {
+        "spend_cad": {"before": f"{spend_before:.2f}", "after": f"{spend_after:.2f}", "limit": limit("max_spend_cad")},
+        "state_changes": {
+            "before": task.state_changes,
+            "after": task.state_changes + (1 if invocation.state_changing else 0),
+            "limit": limit("max_state_changes"),
+        },
+        "calls": {"before": task.calls, "after": task.calls + 1, "limit": limit("max_calls")},
+    }
