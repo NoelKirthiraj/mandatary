@@ -41,22 +41,22 @@ The demo enrols an agent and an approver. A principal signs a mandate permitting
     4 tool_call        invoices.lookup
     5 decision         invoices.lookup allow CORE-ALLOW-MANDATED-TOOL
     6 token_exchanged  invoices.lookup
-    7 tool_result      invoices.lookup
+    7 tool_result      invoices.lookup ok
     8 tool_call        payments.initiate
     9 decision         payments.initiate allow CORE-ALLOW-MANDATED-TOOL
    10 token_exchanged  payments.initiate
-   11 tool_result      payments.initiate
+   11 tool_result      payments.initiate ok
    12 tool_call        payments.initiate
    13 decision         payments.initiate escalate AP-ESCALATE-PAYMENT-OVER-10K
    14 escalation       payments.initiate escalate AP-ESCALATE-PAYMENT-OVER-10K
-   15 approval         payments.initiate approved by approver@example.ca (signed)
+   15 approval         payments.initiate approved by approver@example.ca
    16 token_exchanged  payments.initiate
-   17 tool_result      payments.initiate
+   17 tool_result      payments.initiate ok
    18 tool_call        payments.initiate
    19 decision         payments.initiate deny CORE-DENY-SPEND-LIMIT
-   20 revocation       killed by approver@example.ca (signed)
+   20 revocation       killed by approver@example.ca
    21 decision         deny task-not-active
-OK chain verifies: 22 events in correlation 28389216-8531-4e8e-885b-93bd795e282c
+OK chain verifies: 22 events in correlation 28389216-8531-4e8e-885b-93bd795e282c; 2 signatures verified against trusted keys
 ```
 
 The approver console is at <http://localhost:8080/console/>. Sign in with an approver's identifier and private JWK: the demo leaves one in the `cli` container's `/demo` volume, or register your own with `POST /v1/approvers`.
@@ -137,7 +137,7 @@ mandatary approver decide <approval_id> approved --key approver.jwk --sub approv
 mandatary approver kill <corr_id> --reason "suspected compromise" --key approver.jwk --sub approver@example.ca
 ```
 
-**9. Verify the evidence chain.** `mandatary verify` fetches the task's events and checks every schema, sequence number, link and hash itself. `--file` verifies an exported JSON file offline.
+**9. Verify the evidence.** `mandatary verify` fetches the task's events and checks every schema, sequence number, link and hash itself. It also checks every approval and revocation signature against trusted keys: the approver's registered key (`GET /v1/approvers`), or the gateway's published key for timeouts and admin kills. Each signature must bind its event's task, approver, decision and argument digest. This catches a forged or relabelled approval even if the whole chain has been rewritten. `--file` verifies an exported JSON file offline, with `--keys` naming a file of trusted keys (`{"approvers": [...], "jwks": {...}}`). Verification fails if signed events are present and no keys are given, unless you pass `--skip-signatures`.
 
 ```sh
 mandatary verify <corr_id> --gateway http://localhost:8080 --admin-token $ADMIN -v
@@ -149,7 +149,7 @@ Every invocation is decided by Cedar, outside the model, as a pure function of t
 
 Decisions are made in two steps. First, Cedar action `invoke`: any forbid denies, otherwise a permit allows. Then, only for a call that would be allowed, action `require_approval`: any permit turns the result into `escalate`. Deny therefore always outranks escalate. Every rule carries an `@id`, and every rule that fired is reported in `rules_fired`.
 
-- **Limits.** The mandate's `max_calls`, `max_spend_cad` and `max_state_changes` bound what the task is allowed to do. A call that would take a counter past its limit is denied (`CORE-DENY-CALL-LIMIT`, `CORE-DENY-SPEND-LIMIT`, `CORE-DENY-STATE-CHANGE-LIMIT`). Only allowed calls count. Counters are locked for the duration of each decision, so concurrent calls cannot share a remaining budget. A spend amount must be a non-negative integer or decimal string with at most two places (`CORE-DENY-SPEND-AMOUNT-INVALID`).
+- **Limits.** The mandate's `max_calls`, `max_spend_cad` and `max_state_changes` bound what the task is allowed to do. A call that would take a counter past its limit is denied (`CORE-DENY-CALL-LIMIT`, `CORE-DENY-SPEND-LIMIT`, `CORE-DENY-STATE-CHANGE-LIMIT`). Only allowed calls count. They are charged when the tool token is issued, before the tool answers, so a call that fails at the tool still counts ([ADR 0004](docs/adr/0004-charge-limits-at-exchange.md)). Counters are locked for the duration of each decision, so concurrent calls cannot share a remaining budget. A spend amount must be a non-negative integer or decimal string with at most two places (`CORE-DENY-SPEND-AMOUNT-INVALID`).
 - **Argument rules.** `argument_rules` maps a tool to per-argument constraints: `max`, `min`, `enum`, `const`, `pattern`. A violation denies with `CORE-DENY-ARGUMENT-RULE` plus one `ARG:<argument>:<operator>` entry per violated constraint. A constrained argument that is missing is `ARG:<argument>:required`. A mandate with malformed rules gets no token (`argument-rule-invalid`).
 - **Impact tiers.** The effective tier is the higher of the mandate's `impact_tier` and the tool's. Tier 3 and above escalates (`CORE-ESCALATE-TIER-3`). An `anomaly` risk signal escalates tier 2 (`CORE-ESCALATE-ANOMALY`). Risk signals are inputs a rule may read; they cannot decide on their own. Until milestone 3 adds the approval service, an escalated call returns 403 with `"result": "escalate"` and the tool is not called.
 - **Versions.** A policy version is `<pack>@<digest>` over every file in the set: core, schema and pack. The gateway stores each version's text before its first decision, so `GET /v1/policies/{version}` (admin) returns exactly what decided any recorded call.
@@ -163,6 +163,7 @@ An escalated call is suspended, not refused ([ADR 0002](docs/adr/0002-human-sign
 - **Signed decisions.** An approver signs each decision with their key: an ES256 JWS binding the approval, the task, the tool and the argument digest. The signature is the credential. Nothing an agent holds can produce one, and a principal cannot approve their own task. On approval the gateway re-checks the policy against current counters and then executes exactly the approved call, once. A deny on re-check prevails.
 - **Timeouts.** Each approval policy sets a timeout, fallback and minimum approver tier for tiers 3 and 4. Core's `approval/default` allows 900 seconds at tier 3 and 3,600 at tier 4. The only fallback is deny. A background sweep, and any read of the approval, resolves it once its deadline passes. A pack may add policies in `approval.json`; a mandate names one in `approval_policy_ref`.
 - **Kill.** `POST /v1/tasks/{corr_id}/kill`, by the admin or with an approver's signed kill, revokes a running task without the agent's cooperation. The agent's next call fails, and any pending approvals are resolved as killed.
+- **Tool outcomes.** Each `tool_result` event records the tool's status and a digest of its response, never the response itself ([ADR 0003](docs/adr/0003-record-tool-outcomes-as-digests.md)).
 - **Evidence.** Every outcome is an `approval` event whose `sig` verifies under the approver's registered key or, for timeouts and admin kills, the gateway's published key. A kill also writes a `revocation` event before it takes effect.
 
 ## Refusals

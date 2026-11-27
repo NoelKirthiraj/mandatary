@@ -222,6 +222,13 @@ class Signoff:
             payload = verify_signed_payload(signature, import_key(approver.jwk))
         except ApprovalSignatureError as exc:
             raise SignoffError(401, exc.rule, str(exc)) from exc
+        # Lock order is task, then approval, everywhere (invoke, kill, decide), so a kill racing
+        # an approval cannot deadlock against it.
+        corr_id = session.scalar(select(ApprovalRow.corr_id).where(ApprovalRow.approval_id == approval_id))
+        if corr_id is None:
+            raise SignoffError(404, "approval-unknown", approval_id)
+        task = session.get(TaskRow, corr_id, with_for_update=True)
+        assert task is not None
         row = self.lock(session, approval_id)
         if row.status != "pending":
             session.commit()  # keep a timeout resolved just now
@@ -245,19 +252,28 @@ class Signoff:
         if verdict == "rejected":
             session.commit()
             return self.outcome(row)
-        return self._execute_approved(session, row)
+        return self._execute_approved(session, row, task)
 
-    def _execute_approved(self, session: Session, row: ApprovalRow) -> dict[str, Any]:
-        task = session.get(TaskRow, row.corr_id, with_for_update=True)
+    def _execute_approved(self, session: Session, row: ApprovalRow, task: TaskRow) -> dict[str, Any]:
+        """Run an approved call. The caller holds the task lock, then the approval lock."""
         mandate = session.get(MandateRow, row.mandate_id)
         agent = session.get(AgentRow, row.agent_id)
         tool = session.get(ToolRow, row.tool)
-        assert task is not None and mandate is not None and agent is not None
+        assert mandate is not None and agent is not None
         subject = Subject(row.corr_id, row.agent_id, row.principal_sub, row.mandate_id, 0)
         invocation = build_invocation(row.tool, tool, row.args)
-        recheck = decide(mandate.mandate, agent.record, invocation, counters_of(task), {}, self.policy)
-        if recheck.result == "deny" or tool is None or task.state != "active":
-            # Approval never overrides a deny: record the re-check that refused it.
+        refusal: dict[str, Any] | None = None
+        if task.state != "active":
+            refusal = _check_refusal("task-not-active")
+        elif tool is None:
+            refusal = _check_refusal("tool-not-registered")
+        else:
+            recheck = decide(mandate.mandate, agent.record, invocation, counters_of(task), {}, self.policy)
+            if recheck.result == "deny":
+                refusal = recheck.as_evidence()  # approval never overrides a deny
+        if refusal is not None or tool is None:
+            # Record the decision that refused the approved call, naming the rule that caused it.
+            refusal = refusal or _check_refusal("tool-not-registered")
             evidence.append(
                 session,
                 row.corr_id,
@@ -265,10 +281,10 @@ class Signoff:
                 row.agent_id,
                 **subject.common(),
                 action=action_record(row.tool, row.args),
-                decision=recheck.as_evidence(),
+                decision=refusal,
             )
             row.status = "denied"
-            row.resolution = {**(row.resolution or {}), "decision": recheck.as_evidence()}
+            row.resolution = {**(row.resolution or {}), "decision": refusal}
             session.commit()
             return self.outcome(row)
         status, result = execute(
@@ -318,7 +334,7 @@ class Signoff:
         evidence.append(session, corr_id, "revocation", task.agent_id, **subject.common(), approval=killed)
         task.state = "killed"
         pending = session.scalars(
-            select(ApprovalRow).where(ApprovalRow.corr_id == corr_id, ApprovalRow.status == "pending")
+            select(ApprovalRow).where(ApprovalRow.corr_id == corr_id, ApprovalRow.status == "pending").with_for_update()
         ).all()
         for row in pending:
             self._resolve(session, row, "killed", actor, sig)
@@ -374,10 +390,15 @@ class Signoff:
             mandate_id=row.mandate_id,
             depth=0,
             action=action_record(row.tool, row.args),
-            decision={"result": "deny", "policy_version": APPROVAL_CHECKS_VERSION, "rules_fired": [rule]},
+            decision=_check_refusal(rule),
         )
         session.commit()
         raise SignoffError(403, rule, f"approval refused: {rule}")
+
+
+def _check_refusal(rule: str) -> dict[str, Any]:
+    """A deny made by the sign-off service itself, outside the policy decision point (ADR 0001)."""
+    return {"result": "deny", "policy_version": APPROVAL_CHECKS_VERSION, "rules_fired": [rule]}
 
 
 def _projection(task: TaskRow, mandate: dict[str, Any], invocation: Invocation) -> dict[str, Any]:

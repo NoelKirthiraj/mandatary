@@ -195,3 +195,44 @@ def test_kill_stops_a_running_task(admin: AdminClient) -> None:
     admin.kill(agent.corr_id, "integration test")
     status, body = agent.invoke("invoices.lookup", {"invoice_id": "INV-1002"})
     assert (status, body["error"]) == (401, "task-not-active")
+
+
+def test_kill_racing_an_approval_never_deadlocks(admin: AdminClient) -> None:
+    """Decide, kill and invoke all lock the task row before any approval row (lock order)."""
+    approver_key = generate_key()
+    approver_sub = f"approver-{uuid.uuid4().hex[:6]}@example.ca"
+    admin.register_approver(approver_sub, "Race Approver", 3, public_jwk(approver_key))
+    approver = ApproverClient(URL, approver_sub, approver_key)
+
+    for _ in range(8):
+        agent = start_task(admin, sorted(TOOLS), limits={"max_spend_cad": 30000})
+        assert agent.invoke("invoices.lookup", {"invoice_id": "INV-1001"})[0] == 200
+        approval_id = agent.invoke("payments.initiate", {"invoice_id": "INV-1001", "amount_cad": "12000.00"})[1][
+            "approval_id"
+        ]
+        assert agent.corr_id is not None
+        corr_id = agent.corr_id
+
+        def approve(approval_id: str = approval_id) -> int:
+            try:
+                approver.decide(approval_id, "approved")
+                return 200
+            except GatewayError as exc:
+                return exc.status
+
+        def kill(corr_id: str = corr_id) -> int:
+            try:
+                admin.kill(corr_id, "race")
+                return 200
+            except GatewayError as exc:
+                return exc.status
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            pending_decision, pending_kill = pool.submit(approve), pool.submit(kill)
+            decided, killed = pending_decision.result(timeout=30), pending_kill.result(timeout=30)
+
+        assert killed == 200
+        assert decided in (200, 409)  # approved before the kill, or refused because the kill won
+        final = agent.approval_status(approval_id)[1]["status"]
+        assert final == ("approved" if decided == 200 else "killed")
+        assert verify_chain(admin.evidence(corr_id)).ok

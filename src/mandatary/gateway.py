@@ -31,7 +31,7 @@ from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from joserfc.jwk import ECKey
 from pydantic import BaseModel, Field
-from sqlalchemy import Engine
+from sqlalchemy import Engine, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -475,6 +475,17 @@ def create_app(
         )
         session.commit()
         return {"kid": kid, "sub": body.sub, "max_tier": body.max_tier}
+
+    @app.get("/v1/approvers")
+    def list_approvers(session: DB, _: Admin) -> dict[str, Any]:
+        """Every approver key ever registered, so any recorded approval can be verified."""
+        rows = session.scalars(select(ApproverRow).order_by(ApproverRow.created_at))
+        return {
+            "approvers": [
+                {"kid": r.kid, "sub": r.sub, "display_name": r.display_name, "max_tier": r.max_tier, "jwk": r.jwk}
+                for r in rows
+            ]
+        }
 
     @app.get("/v1/approvals")
     def get_approvals(session: DB, authorization: Annotated[str | None, Header()] = None) -> dict[str, Any]:

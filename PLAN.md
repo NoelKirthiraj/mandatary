@@ -15,6 +15,8 @@ Specification: docs/whitepaper.md. Standing instructions: CLAUDE.md.
 | 7 | Threat scenarios and conformance | not started | |
 | 8 | Public-sector scenario and release | not started | |
 
+Post-M3 review fixes (2026-11-27): `tool_result` events record the tool's status and a response digest (ADR 0003); `mandatary verify` checks approval and revocation signatures against trusted keys and fails on a forged, relabelled or moved approval; decide locks the task before the approval, the same order as invoke and kill, with a concurrent kill-versus-approve test on Postgres; limits are charged at exchange (ADR 0004); an approved call on a task no longer active records `task-not-active`.
+
 ## Milestones and acceptance criteria
 
 ### M1 Walking skeleton

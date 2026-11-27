@@ -181,3 +181,28 @@ def test_tool_rejects_a_token_for_another_tool(world: World) -> None:
         headers={"Authorization": token},
     )
     assert response.status_code == 401
+
+
+def test_tool_result_records_the_outcome_as_status_and_digest(world: World) -> None:
+    agent = started(world)
+    status, body = agent.invoke("invoices.lookup", {"invoice_id": "INV-1001"})
+    assert status == 200
+    assert agent.corr_id is not None
+    result_event = world.admin.evidence(agent.corr_id)[-1]
+    assert result_event["type"] == "tool_result"
+    assert result_event["result"] == {"status": "ok", "digest": digest_of(body["result"])}
+    assert "Example Supplies" not in str(result_event)  # the response itself is not stored
+
+
+def test_failed_tool_call_records_an_error_outcome(world: World) -> None:
+    agent = started(world)
+
+    def fail(_: httpx.Request) -> None:
+        raise httpx.ConnectError("tool down")
+
+    world.before_tool_call.append(fail)
+    status, body = agent.invoke("invoices.lookup", {"invoice_id": "INV-1001"})
+    assert status == 502
+    assert agent.corr_id is not None
+    result_event = world.admin.evidence(agent.corr_id)[-1]
+    assert result_event["result"] == {"status": "error", "digest": digest_of(body["result"])}

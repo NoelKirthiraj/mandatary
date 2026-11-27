@@ -28,6 +28,7 @@ from typing import Any
 import httpx2 as httpx
 
 from mandatary import mandate as mandate_mod
+from mandatary.audit import TrustedKeys, signed_events, verify_signatures
 from mandatary.client import ApproverClient, GatewayError
 from mandatary.dpop import create_proof
 from mandatary.evidence import verify_chain
@@ -52,39 +53,63 @@ def _admin_token(explicit: str | None, key_dir: Path) -> str:
     raise SystemExit("admin token required: --admin-token, MANDATARY_ADMIN_TOKEN or the dev key directory")
 
 
+def _fetch(url: str, token: str) -> Any:
+    response = httpx.get(url, headers={"Authorization": f"Bearer {token}"}, timeout=30.0)
+    if response.status_code != 200:
+        raise SystemExit(f"FAIL could not fetch {url}: {response.status_code} {response.text}")
+    return response.json()
+
+
 def cmd_verify(args: argparse.Namespace) -> int:
+    keys: TrustedKeys | None = None
     if args.file:
         loaded = _read_json(args.file)
         events = loaded["events"] if isinstance(loaded, dict) else loaded
+        if args.keys:
+            keys = TrustedKeys.from_file(Path(args.keys).read_text("utf-8"))
     else:
         if not args.corr_id:
             raise SystemExit("give a corr_id or --file")
         token = _admin_token(args.admin_token, Path(args.key_dir))
-        response = httpx.get(
-            f"{args.gateway.rstrip('/')}/v1/evidence/{args.corr_id}",
-            headers={"Authorization": f"Bearer {token}"},
-            timeout=30.0,
-        )
-        if response.status_code != 200:
-            print(f"FAIL could not fetch evidence: {response.status_code} {response.text}")
-            return 2
-        events = response.json()["events"]
+        base = args.gateway.rstrip("/")
+        events = _fetch(f"{base}/v1/evidence/{args.corr_id}", token)["events"]
+        if args.keys:
+            keys = TrustedKeys.from_file(Path(args.keys).read_text("utf-8"))
+        elif not args.skip_signatures:
+            keys = TrustedKeys.from_documents(
+                _fetch(f"{base}/v1/approvers", token)["approvers"], _fetch(f"{base}/.well-known/jwks.json", token)
+            )
     if args.corr_id and events and events[0].get("corr_id") != args.corr_id:
         print(f"FAIL events belong to {events[0].get('corr_id')}, not {args.corr_id}")
         return 1
     report = verify_chain(events)
+    signed = signed_events(events)
+    if signed and keys is not None and not args.skip_signatures:
+        report.problems.extend(verify_signatures(events, keys))
+    elif signed and not args.skip_signatures:
+        report.problems.append(
+            f"{len(signed)} signed events, but no trusted keys to check them: give --keys, or --skip-signatures"
+        )
     if args.verbose:
         for event in events:
             decision = event.get("decision")
             suffix = f" {decision['result']} {','.join(decision['rules_fired'])}" if decision else ""
             if approval := event.get("approval"):
-                suffix += f" {approval['result']} by {approval['approver']} (signed)"
+                suffix += f" {approval['result']} by {approval['approver']}"
+            if result := event.get("result"):
+                suffix += f" {result['status']}"
             tool = event.get("action", {}).get("tool")
             print(f"  {event.get('seq'):>3} {event.get('type'):<16}{(' ' + tool) if tool else ''}{suffix}")
     if report.ok:
-        print(f"OK chain verifies: {report.count} events in correlation {report.corr_id}")
+        if not signed:
+            signatures = "no signed events"
+        elif args.skip_signatures:
+            signatures = f"{len(signed)} signatures NOT checked (--skip-signatures)"
+        else:
+            signatures = f"{len(signed)} signatures verified against trusted keys"
+        print(f"OK chain verifies: {report.count} events in correlation {report.corr_id}; {signatures}")
         return 0
-    print(f"FAIL chain does not verify for correlation {report.corr_id}:")
+    print(f"FAIL evidence does not verify for correlation {report.corr_id}:")
     for problem in report.problems:
         print(f"  - {problem}")
     return 1
@@ -168,6 +193,13 @@ def build_parser() -> argparse.ArgumentParser:
     verify.add_argument("--admin-token")
     verify.add_argument("--key-dir", default=default_key_dir)
     verify.add_argument("--file", help="verify an exported events JSON file instead of fetching")
+    verify.add_argument(
+        "--keys",
+        help='trusted keys file {"approvers": [...], "jwks": {...}}; by default fetched from the gateway',
+    )
+    verify.add_argument(
+        "--skip-signatures", action="store_true", help="check the hash chain only, not approval signatures"
+    )
     verify.add_argument("-v", "--verbose", action="store_true")
     verify.set_defaults(func=cmd_verify)
 

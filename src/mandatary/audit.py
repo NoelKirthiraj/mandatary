@@ -1,0 +1,117 @@
+# Copyright 2026 Noel Kirthiraj
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Verifying the signatures in an evidence chain (ADR 0002).
+
+The hash chain proves the events were not altered after they were written. It does not prove
+an approval came from the approver it names: whoever can rewrite the log can rewrite the chain.
+The signatures prove that, given keys from a source the auditor trusts:
+
+- an ``approval`` or ``revocation`` event naming a human approver must carry a JWS made with a
+  key registered to that approver;
+- one naming ``system:approval-timeout`` or ``admin`` must carry a JWS made with a gateway key;
+- the signed payload must bind the event: its task, its approver, its decision and, for an
+  approval, the digest of the exact arguments.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from typing import Any
+
+from mandatary.approvals import (
+    ADMIN_APPROVER,
+    TIMEOUT_APPROVER,
+    ApprovalSignatureError,
+    signer_kid,
+    verify_signed_payload,
+)
+from mandatary.keys import import_key
+
+GATEWAY_SIGNERS = frozenset({TIMEOUT_APPROVER, ADMIN_APPROVER})
+
+
+@dataclass
+class TrustedKeys:
+    """Public keys an auditor trusts: registered approvers by kid, and the gateway's JWKS."""
+
+    approvers: dict[str, tuple[str, dict[str, Any]]] = field(default_factory=dict)
+    gateway: dict[str, dict[str, Any]] = field(default_factory=dict)
+
+    @classmethod
+    def from_documents(cls, approvers: list[dict[str, Any]], jwks: dict[str, Any]) -> TrustedKeys:
+        """Build from ``GET /v1/approvers`` (``approvers``) and ``/.well-known/jwks.json``."""
+        return cls(
+            approvers={a["kid"]: (a["sub"], a["jwk"]) for a in approvers},
+            gateway={k["kid"]: k for k in jwks.get("keys", [])},
+        )
+
+    @classmethod
+    def from_file(cls, text: str) -> TrustedKeys:
+        """A keys file: ``{"approvers": [...], "jwks": {"keys": [...]}}``."""
+        data = json.loads(text)
+        return cls.from_documents(data.get("approvers", []), data.get("jwks", {}))
+
+
+def signed_events(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [e for e in events if isinstance(e.get("approval"), dict) and "sig" in e["approval"]]
+
+
+def _check(event: dict[str, Any], keys: TrustedKeys) -> str | None:
+    approval = event["approval"]
+    approver, result, sig = approval.get("approver"), approval.get("result"), approval["sig"]
+    try:
+        kid = signer_kid(sig)
+    except ApprovalSignatureError as exc:
+        return f"signature is malformed: {exc}"
+    if approver in GATEWAY_SIGNERS:
+        jwk = keys.gateway.get(kid)
+        if jwk is None:
+            return f"signed by {kid}, which is not a gateway key"
+    else:
+        registered = keys.approvers.get(kid)
+        if registered is None:
+            return f"signed by {kid}, which is not a registered approver's key"
+        if registered[0] != approver:
+            return f"signed with {registered[0]}'s key but names {approver} as the approver"
+        jwk = registered[1]
+    try:
+        payload = verify_signed_payload(sig, import_key(jwk))
+    except ApprovalSignatureError as exc:
+        return f"signature does not verify: {exc}"
+    if payload.get("approver") != approver:
+        return "signed payload names a different approver"
+    if payload.get("corr_id") != event.get("corr_id"):
+        return "signed payload is for a different task"
+    if result == "killed":
+        if payload.get("action") != "kill":
+            return "a kill is not signed as a kill"
+        return None
+    if event.get("type") != "approval":
+        return f"a {event.get('type')} event carries a {result} approval"
+    if payload.get("decision") != result:
+        return f"signed decision {payload.get('decision')!r} differs from the recorded {result!r}"
+    if payload.get("args_digest") != (event.get("action") or {}).get("args_digest"):
+        return "signed payload is for different arguments"
+    return None
+
+
+def verify_signatures(events: list[dict[str, Any]], keys: TrustedKeys) -> list[str]:
+    """Problems with the signatures in ``events``; empty if every signature checks out."""
+    problems = []
+    for event in signed_events(events):
+        problem = _check(event, keys)
+        if problem:
+            problems.append(f"event {event.get('seq')} ({event.get('type')}): {problem}")
+    return problems

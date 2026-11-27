@@ -28,10 +28,12 @@ from typing import Any
 import pytest
 from joserfc import jws
 from joserfc.jwk import KeySet
+from sqlalchemy.orm import Session
 
 from mandatary.approvals import approval_payload, sign_approval
 from mandatary.canonical import parse_time
 from mandatary.client import AgentClient, ApproverClient, GatewayError
+from mandatary.db import TaskRow
 from mandatary.evidence import verify_chain
 from mandatary.keys import generate_key, import_key
 from tests.conftest import PRINCIPAL, World, agent_config, unsigned_mandate
@@ -375,3 +377,28 @@ def test_mandate_naming_an_unknown_approval_policy_gets_no_token(world: World) -
     with pytest.raises(GatewayError) as caught:
         agent.start_task(world.sign(unsigned_mandate(approval_policy_ref="approval/none-such")))
     assert caught.value.body["error"] == "approval-policy-unknown"
+
+
+def test_approved_call_on_a_task_no_longer_active_is_denied_with_the_reason(world: World) -> None:
+    """Kill resolves pending approvals in the same transaction, so this is a defensive path: if a
+    task stops being active without its approvals being resolved, approval still executes nothing
+    and the evidence names why."""
+    agent, approval_id = escalate_payment(world)
+    with Session(world.engine) as session:
+        task = session.get(TaskRow, agent.corr_id)
+        assert task is not None
+        task.state = "killed"
+        session.commit()
+
+    outcome = world.approver().decide(approval_id, "approved")
+
+    assert outcome["status"] == "denied"
+    assert outcome["decision"]["rules_fired"] == ["task-not-active"]
+    assert world.tool_requests == []
+    last = events(world, agent)[-1]
+    assert last["type"] == "decision"
+    assert last["decision"] == {
+        "result": "deny",
+        "policy_version": "approval-checks@m3",
+        "rules_fired": ["task-not-active"],
+    }

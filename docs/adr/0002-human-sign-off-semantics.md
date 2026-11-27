@@ -19,4 +19,4 @@ Sections 5.4 and 6.6 of the whitepaper say that on escalate the gateway suspends
 
 ## Consequences
 
-An auditor can check every approval against the approver's registered key and see the exact call it authorized. Approvals cannot override limits or policy. The agent needs to poll, which `AgentClient.wait()` wraps. Principal-initiated kill needs an authenticated principal session and is deferred to milestone 5.
+An auditor can check every approval against the approver's registered key and see the exact call it authorized; `mandatary verify` does this by default and fails on any signature that does not check out. Approvals cannot override limits or policy. The agent needs to poll, which `AgentClient.wait()` wraps. Principal-initiated kill needs an authenticated principal session and is deferred to milestone 5.

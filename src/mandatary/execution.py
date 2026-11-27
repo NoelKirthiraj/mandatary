@@ -119,6 +119,8 @@ def execute(
     """Charge, exchange, record, commit, then call the tool and record the result.
 
     The caller holds the task row lock and has already recorded the decision in this transaction.
+    Limits are charged here, at the exchange, before the tool answers: a call that then fails at
+    the tool still counts (ADR 0004).
     """
     record = action_record(invocation.tool, invocation.args)
     charge(task, invocation)
@@ -134,7 +136,16 @@ def execute(
     session.commit()
 
     status, payload = call_tool(tool_client, tool, tool_token, invocation.args)
-    evidence.append(session, subject.corr_id, "tool_result", subject.agent_id, **subject.common(), action=record)
+    # The outcome is recorded as a status and a digest of the response, never the response (ADR 0003).
+    evidence.append(
+        session,
+        subject.corr_id,
+        "tool_result",
+        subject.agent_id,
+        **subject.common(),
+        action=record,
+        result={"status": status, "digest": digest_of(payload)},
+    )
     session.commit()
     return status, payload
 

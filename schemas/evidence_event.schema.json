@@ -18,6 +18,7 @@
     "action": {"type": "object", "properties": {"tool": {"type": "string"}, "args_digest": {"type": "string"}, "args_redacted": {"type": "object"}}},
     "decision": {"type": "object", "required": ["result", "policy_version", "rules_fired"], "properties": {"result": {"type": "string", "enum": ["allow", "deny", "escalate"]}, "policy_version": {"type": "string"}, "rules_fired": {"type": "array", "items": {"type": "string"}}, "risk_signals": {"type": "object"}}},
     "approval": {"type": "object", "properties": {"approver": {"type": "string"}, "result": {"type": "string", "enum": ["approved", "rejected", "killed", "timeout"]}, "ts": {"type": "string", "format": "date-time"}, "sig": {"type": "string"}}},
+    "result": {"type": "object", "required": ["status", "digest"], "properties": {"status": {"type": "string", "enum": ["ok", "error"]}, "digest": {"type": "string", "pattern": "^sha256:[a-f0-9]{64}$"}}, "additionalProperties": false, "description": "Outcome of a tool call (tool_result events): whether the tool succeeded, and the digest of its response. The response itself is not stored (ADR 0003)."},
     "model_io": {"type": "object", "properties": {"input_digest": {"type": "string"}, "output_digest": {"type": "string"}, "provider": {"type": "string"}, "model": {"type": "string"}}},
     "hash": {"type": "string", "pattern": "^sha256:[a-f0-9]{64}$"}
   },
