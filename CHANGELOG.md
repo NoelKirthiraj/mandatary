@@ -19,6 +19,7 @@ The first public release: a runnable reference implementation of the gateway spe
 - **ITSP.10.033 identifiers.** Each row of the conformance report, and `docs/compliance-map.md`, gives the ITSP.10.033 controls that the GC AI Security Risk Management Framework's Appendix B lists for the activities covering that row, and names the expectations the framework leaves without an identifier (ADR 0010).
 - **Principal entitlements.** Each principal is registered with the tools they may grant and optional ceilings on a mandate's limits; the issuer refuses a root mandate beyond them (`principal-entitlement-exceeded`, `principal-limit-exceeded`). A principal with no entitlement may grant nothing (ADR 0011).
 - **Oversight measures by tier.** The E-23 inventory reports, per agent and per approval tier, the approval rate and median time from escalation to decision, and the distribution of delegation depth (whitepaper 9.4, ADR 0011).
+- **Whitepaper v1.1** (`docs/whitepaper.md`; version 1.0 is published on SSRN). It cites this repository, corrects Table 3's Directive on Automated Decision-Making entry for human approval to the 2025-06-24 version (a human final decision at levels III and IV, not "Levels II to IV intervention"; ADR 0009) and points to the ITSP.10.033 identifiers in `docs/compliance-map.md`.
 - **Release.** A wheel and source distribution that carry the JSON schemas and policy packs, so an installed gateway runs without a repository checkout; a CycloneDX SBOM of the gateway's own runtime dependencies; `CITATION.cff`, `SECURITY.md`, an index of the ADRs and a French README. The release workflow publishes these with the conformance and completeness reports.
 
 ### Known limitations
@@ -27,7 +28,6 @@ The first public release: a runnable reference implementation of the gateway spe
 - The development stack generates its own signing keys and trusts the mock identity provider. Neither is suitable outside development.
 - Runtime examples run with live models report their tool calls but not yet their model calls, so model-call evidence is complete only in scripted mode.
 - OSFI publishes no machine-readable format for the E-23 inventory; the export uses the project's own schema, `schemas/exports/e23_inventory.schema.json`.
-- Conformance row 6 states the Directive's human-involvement requirement as the 2025-06-24 version does (a human final decision at levels III and IV), which differs from whitepaper Table 3 ("Levels II to IV intervention") until the whitepaper is revised (ADR 0009).
 - Which framework activity covers which Table 3 row is the author's reading, recorded in ADR 0010; it has not been confirmed by the Treasury Board Secretariat or the Canadian Centre for Cyber Security.
 - No container image or PyPI package is published.
 - Four departures from the whitepaper are recorded in ADR 0012: the evidence log shares the gateway's database (mitigated by seals, export bundles and the SIEM copy); tool records carry no argument schema or provenance attestation; approvers authenticate with registered keys, not through the identity provider; and no monitoring rule revokes a task (indicators escalate to a human instead).

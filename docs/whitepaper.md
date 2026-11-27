@@ -6,7 +6,9 @@ Independent Researcher, Toronto, Canada
 
 noel@kirthiraj.com
 
-Working paper, version 1.0, November 24, 2026. Comments welcome.
+Working paper, version 1.1, November 27, 2026. Comments welcome.
+
+*Revision note.* Version 1.0 (November 24, 2026) is published on SSRN. Version 1.1 cites the reference implementation \[33\], corrects the Directive on Automated Decision-Making entry for human approval in Table 3 and records that the ITSP.10.033 identifiers are now given in the implementation's compliance documentation. The requirements, architecture and evaluation method are unchanged.
 
 ### Abstract
 
@@ -26,7 +28,7 @@ Guidance has moved quickly. Between February and November 2026 the United States
 
 What has not moved at the same pace is engineering. The tenets and frameworks are principles. The vendor products address one slice of the lifecycle inside one ecosystem. The IETF draft composes protocols but defines no implementation. The Singapore reference code is not openly licensed. In Canada, no institution has published an end-to-end, runnable architecture that an engineering team can deploy and a risk function can trace to the obligations it must meet.
 
-This paper makes three contributions. First, it derives a concrete requirements set for agent identity, authorization and evidence from the Canadian instruments and the international tenets and shows that they are substantially aligned (Section 3). Second, it specifies a reference architecture and its protocol flows and information model at a level sufficient to implement (Sections 5 to 7), together with a traceability matrix from each control to each obligation (Section 8). Third, it proposes an evaluation method in which the implementation produces its own evidence of conformance, so that the claim of compliance is executable rather than asserted (Section 9). An open-source implementation accompanying this paper is in development; the paper is written so that it can be assessed and built against independently of that code.
+This paper makes three contributions. First, it derives a concrete requirements set for agent identity, authorization and evidence from the Canadian instruments and the international tenets and shows that they are substantially aligned (Section 3). Second, it specifies a reference architecture and its protocol flows and information model at a level sufficient to implement (Sections 5 to 7), together with a traceability matrix from each control to each obligation (Section 8). Third, it proposes an evaluation method in which the implementation produces its own evidence of conformance, so that the claim of compliance is executable rather than asserted (Section 9). An open-source reference implementation accompanying this paper is published under the Apache License 2.0 \[33\]; the paper is written so that it can be assessed and built against independently of that code.
 
 The scope is deliberately narrow. The architecture governs who an agent is, what it may do, who approves what and what is recorded. It does not evaluate the quality of an agent's reasoning, detect prompt injection as such, or protect the model provider; those are adjacent controls for which this architecture supplies evidence. The remainder of the paper is organized as follows. Section 2 reviews related work. Section 3 derives requirements. Section 4 states the threat model. Sections 5 to 7 present the architecture, flows and information model. Section 8 maps controls to obligations. Section 9 describes evaluation. Section 10 discusses limitations and open questions and Section 11 concludes.
 
@@ -146,7 +148,7 @@ Three design decisions in the evidence record warrant explanation. Arguments are
 
 ## 8. Compliance traceability
 
-Table 3 maps each control in the architecture to the obligation or tenet it addresses. The table is intended as the artefact an institution's second line hands to an auditor. The federal framework maps its activities to ITSP.10.033 control identifiers \[8\]; those identifiers are to be inserted from the framework's appendices in the implementation's compliance documentation and are omitted here.
+Table 3 maps each control in the architecture to the obligation or tenet it addresses. The table is intended as the artefact an institution's second line hands to an auditor. The federal framework maps its activities to ITSP.10.033 control identifiers \[8\]; the implementation's compliance documentation gives, for each row of Table 3, the identifiers that the framework's Appendix B lists for the activities covering that row and names the expectations to which the framework assigns none \[33\].
 
 **Table 3. Controls and obligations.**
 
@@ -157,7 +159,7 @@ Table 3 maps each control in the architecture to the obligation or tenet it addr
 | Signed mandate; no standing privilege; per-task short-lived sender-bound tokens | Issuer | Use within approved scope | Short-lived credentials; least agency | Scope | 3, 4, 6 | ASI03 |
 | Attenuating delegation; intersection of grant and entitlement | Issuer | Scope and approval | Delegation bounded by originating user; mutual agent verification | n/a | 2 | ASI03, ASI07 |
 | Deterministic versioned policy decision at every invocation | Policy decision point | Risk-proportionate controls | Least agency; untrusted tool output; approval above threshold | Impact-level requirements | 7, 8 | ASI01, ASI02, ASI05 |
-| Impact-tiered human approval with full context | Human sign-off | Governance and oversight | Human-in-the-loop and override; outputs as recommendations | Levels II to IV intervention | 5 | ASI09 |
+| Impact-tiered human approval with full context | Human sign-off | Governance and oversight | Human-in-the-loop and override; outputs as recommendations | Human final decision at levels III and IV; human intervention where appropriate at I and II | 5 | ASI09 |
 | Out-of-band termination with cascading revocation | Human sign-off, issuer | Retirement and contingency | Kill switch, rollback, fallback | Recourse | 4, 10 | ASI08, ASI10 |
 | Append-only hash-chained evidence with correlation, policy version, approvals, I/O digests | Evidence log | Monitoring; audit evidence | Logging of inputs, outputs, events; audit trails | Record keeping | 10 | ASI06, ASI09 |
 | Per-agent baselines and risk indicators | Evidence log | Ongoing monitoring | Key risk indicators scaled to risk | Ongoing testing | 9 | ASI06, ASI10 |
@@ -202,7 +204,7 @@ The architecture is evaluated by three instruments that the implementation itsel
 
 **9.4 Operational measures.** In deployment, the architecture reports the approval rate and median time-to-decision by impact tier (to detect consent fatigue, which NIST identifies as the principal weakness of human-in-the-loop controls \[1\]), the deny rate by rule, the frequency of mandate violations attempted by agents and the distribution of delegation depth. These measures are intended to inform policy tuning and to be reported to model risk functions as part of ongoing monitoring under E-23.
 
-No empirical results are reported in this version of the paper. The accompanying implementation is in development; results from the threat-scenario suite and from the evidence-completeness score applied to publicly available reference agents will be reported in a subsequent version.
+No empirical results are reported in this version of the paper. The accompanying implementation produces the instruments of Sections 9.1 to 9.3 with each release \[33\]; results from the threat-scenario suite and from the evidence-completeness score applied to publicly available reference agents will be reported in a subsequent version.
 
 ## 10. Limitations and open questions
 
@@ -216,7 +218,7 @@ No empirical results are reported in this version of the paper. The accompanying
 
 **Model-provider trust.** The architecture controls what an agent may do with the tools it is given. It does not control what a model provider does with the inputs it receives and it treats the provider as a tool with its own audience and token. Institutions subject to data-residency or confidentiality constraints must address provider trust separately.
 
-**Regulatory interpretation.** E-23 does not mention agents and the federal framework is guidance rather than a binding instrument. The mapping in Table 3 reflects the author's reading, not a regulator's confirmation. The identifiers from ITSP.10.033 have not yet been inserted and should be validated against the framework's appendices.
+**Regulatory interpretation.** E-23 does not mention agents and the federal framework is guidance rather than a binding instrument. The mapping in Table 3 reflects the author's reading, not a regulator's confirmation. The ITSP.10.033 identifiers in the implementation's compliance documentation are taken from the framework's Appendix B; which of its activities cover which row of Table 3 is likewise the author's reading.
 
 **Absence of empirical results.** The paper specifies an architecture and an evaluation method; it does not yet report results. Readers should treat the conformance claims as testable rather than tested until the subsequent version.
 
@@ -262,3 +264,4 @@ The accompanying implementation is intended to serve three communities. Financia
 30. United States Department of Health and Human Services. *Security Standards for the Protection of Electronic Protected Health Information*, 45 CFR Part 164, Subpart C. https://www.ecfr.gov/current/title-45/subtitle-A/subchapter-C/part-164/subpart-C
 31. European Parliament and Council (2024). *Regulation (EU) 2024/1689 Laying Down Harmonised Rules on Artificial Intelligence (Artificial Intelligence Act)*, Articles 11, 12, 14, 15, 26 and 72. https://eur-lex.europa.eu/eli/reg/2024/1689/oj
 32. Hume, K. (2026). *Most Enterprises Across Canada Have "Some Sort of AI Platform Offered to Their Employees"*, interview, BNN Bloomberg Morning Markets, 20 November 2026. https://www.bnnbloomberg.ca/video/shows/morning-markets/2026/11/20/most-enterprises-across-canada-have-some-sort-of-ai-platform-offered-to-their-employees-hume/
+33. Kirthiraj, N. (2026). *Mandatary: an agent identity, authorization and evidence gateway*, version 0.1.0, software, Apache License 2.0. https://github.com/NoelKirthiraj/mandatary

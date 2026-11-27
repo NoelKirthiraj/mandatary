@@ -19,6 +19,6 @@ Milestone 8 adds a public-sector example at impact level II under the Treasury B
 
 ## Consequences
 
-- The conformance report and the whitepaper disagree on row 6 until the whitepaper is revised; `docs/compliance-map.md` explains the difference.
+- The conformance report and the whitepaper disagree on row 6 until the whitepaper is revised; `docs/compliance-map.md` explains the difference. (2026-11-27: whitepaper version 1.1 adopts the correction; version 1.0, published on SSRN, keeps the original wording.)
 - The example's evidence shows level II exactly where it is permissive (approvals with no human) and a stricter departmental choice where it is not required (denials), so a reader can see both in one run.
 - The Directive's notice, peer review, GBA Plus, training and approval-to-operate requirements are the department's. The example's README lists every Appendix C requirement and says which the gateway evidences and which it cannot.
