@@ -1,6 +1,6 @@
 [project]
 name = "mandatary"
-version = "0.0.1"
+version = "0.1.0"
 description = "Reference implementation of an agent identity, authorization and evidence gateway"
 readme = "README.md"
 license = "Apache-2.0"
@@ -48,6 +48,7 @@ dev = [
     "pytest>=9.2.0",
     "ruff>=0.17.6",
     "types-jsonschema>=4.26.0.20261006",
+    "types-pyyaml>=6.0.12.20261122",
 ]
 
 [project.scripts]
@@ -56,10 +57,16 @@ mandatary = "mandatary.cli:main"
 [tool.hatch.build.targets.wheel]
 packages = ["src/mandatary"]
 
+# schemas/ and policies/ stay at the repository root (they are the specification's artefacts);
+# the wheel carries copies so an installed gateway works without a checkout.
+[tool.hatch.build.targets.wheel.force-include]
+"schemas" = "mandatary/_data/schemas"
+"policies" = "mandatary/_data/policies"
+
 [tool.mypy]
 strict = true
 python_version = "3.12"
-files = ["src", "tests", "examples", "alembic", "evals"]
+files = ["src", "tests", "examples", "alembic", "evals", "scripts"]
 # Each runtime example is a script named agent.py; check them one at a time: scripts/typecheck.sh
 exclude = ["^examples/[^/]+/agent\\.py$"]
 explicit_package_bases = true

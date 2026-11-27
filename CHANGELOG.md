@@ -1,0 +1,29 @@
+# Changelog
+
+All notable changes to Mandatary are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Before 1.0.0, a minor version may change the API, the schemas or the evidence format; each such change is recorded here and, where it departs from the whitepaper, in an ADR.
+
+## [0.1.0] - 2026-11-27
+
+The first public release: a runnable reference implementation of the gateway specified in [`docs/whitepaper.md`](docs/whitepaper.md). It is a reference, not a product, and is not production-ready.
+
+### Added
+
+- **M1 Walking skeleton.** Identity registry, signed task mandates, task tokens, a Cedar policy decision point, a hash-chained evidence log, one demonstration tool, `scripts/demo.sh` and `mandatary verify`. Gateway refusals are recorded as decision events (ADR 0001).
+- **M2 Policy and limits.** Policy packs validated against a Cedar schema, with `policies/bank-ap-reconciler` as the example; cumulative limits locked per decision; argument rules evaluated inside the pure decision; impact tiers; escalation. Policy versions are stored and served.
+- **M3 Human sign-off.** An approval queue routed by impact tier, the approver console at `/console`, timeouts with a deny-only fallback, the kill switch, and approvals signed by the approver's key and checked by `mandatary verify` (ADR 0002). Tool outcomes are recorded as a status and a digest (ADR 0003); limits are charged when the token is exchanged (ADR 0004).
+- **M4 Exchange and delegation.** Per-tool tokens exchanged inside the gateway with RFC 8693 semantics and checked by tools with `ToolTokenVerifier`; a DPoP replay cache; delegation by gateway-signed child mandates that only attenuate, with limits reserved from the parent; revocation of every descendant (ADR 0005). Runtime examples for the Claude Agent SDK, the OpenAI Agents SDK and Google ADK share one scenario.
+- **M5 Identity federation.** SPIFFE (X.509-SVID and JWT-SVID), Microsoft Entra federated identity credentials and Okta workload identity; bearer credentials bound to their first DPoP key; configuration digest attestation by registered attesters; suspension and revocation on configuration change; principal-initiated kill (ADR 0006).
+- **M6 Evidence and exports.** Agents close their own tasks; gateway-signed seals on close and kill; offline export bundles; an E-23 model inventory export; a CycloneDX 1.7 AI-BOM per agent; an at-least-once SIEM forwarder; OpenTelemetry tracing keyed on the correlation identifier; signing-key history (ADR 0007).
+- **M7 Threat scenarios and conformance.** Threat scenarios for OWASP ASI01 to ASI10 and impersonation; a conformance check for each row of whitepaper Table 3 and a report generated from them; an evidence-completeness score; model-call recording; deterministic risk indicators (ADR 0008).
+- **Release.** A wheel and source distribution that carry the JSON schemas and policy packs, so an installed gateway runs without a repository checkout; a CycloneDX SBOM of the gateway's own runtime dependencies; `CITATION.cff`, `SECURITY.md`, an index of the ADRs and a French README. The release workflow publishes these with the conformance and completeness reports.
+
+### Known limitations
+
+- Identity federation is tested against in-process mock issuers and the `mock-idp` development service, not against real SPIRE, Entra or Okta deployments.
+- The development stack generates its own signing keys and trusts the mock identity provider. Neither is suitable outside development.
+- Runtime examples run with live models report their tool calls but not yet their model calls, so model-call evidence is complete only in scripted mode.
+- OSFI publishes no machine-readable format for the E-23 inventory; the export uses the project's own schema, `schemas/exports/e23_inventory.schema.json`.
+- The Directive on Automated Decision-Making public-sector example and the ITSP.10.033 control identifiers in the compliance map are not yet included.
+- No container image or PyPI package is published.
+
+[0.1.0]: https://github.com/NoelKirthiraj/mandatary/releases/tag/v0.1.0

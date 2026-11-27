@@ -40,8 +40,8 @@ def _schema_dir() -> Path:
     if override:
         return Path(override)
     here = Path(__file__).resolve()
-    for parent in here.parents:
-        candidate = parent / "schemas"
+    packaged = here.parent / "_data" / "schemas"  # an installed wheel
+    for candidate in (packaged, *(parent / "schemas" for parent in here.parents)):
         if (candidate / "task_mandate.schema.json").is_file():
             return candidate
     raise FileNotFoundError("schemas/ directory not found; set MANDATARY_SCHEMA_DIR")

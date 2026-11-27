@@ -246,12 +246,13 @@ def load_pack(directory: Path) -> Policy:
 
 
 def policies_dir() -> Path:
-    """The repository's ``policies/`` directory (or ``MANDATARY_POLICY_DIR``)."""
+    """``MANDATARY_POLICY_DIR``, the copy inside an installed wheel, or the repository's ``policies/``."""
     override = os.environ.get("MANDATARY_POLICY_DIR")
     if override:
         return Path(override)
-    for parent in Path(__file__).resolve().parents:
-        candidate = parent / "policies"
+    here = Path(__file__).resolve()
+    packaged = here.parents[1] / "_data" / "policies"
+    for candidate in (packaged, *(parent / "policies" for parent in here.parents)):
         if candidate.is_dir() and any(candidate.glob("*/*.cedar")):
             return candidate
     raise PolicyLoadError("policies/ directory not found; set MANDATARY_POLICY_DIR")

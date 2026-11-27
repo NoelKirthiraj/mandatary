@@ -23,6 +23,8 @@ jobs:
       - run: uv run ruff format --check .
       - run: scripts/typecheck.sh
       - run: uv run pytest -q
+      - name: the built wheel works outside the repository
+        run: uv run pytest -m build -q
       - uses: actions/setup-node@v7.1.0
         with:
           node-version: 26
@@ -77,7 +79,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 \
-            || gh release create "$GITHUB_REF_NAME" --prerelease --title "$GITHUB_REF_NAME" --notes "Release $GITHUB_REF_NAME"
+            || gh release create "$GITHUB_REF_NAME" --verify-tag --title "Mandatary $GITHUB_REF_NAME" --notes "Release notes follow from release.yml." \
+            || true  # release.yml created it in the meantime
           gh release upload "$GITHUB_REF_NAME" reports/conformance-report.md reports/conformance-report.json \
             reports/completeness-report.json --clobber
       # The integration tests above run all three runtime examples in scripted mode. On release

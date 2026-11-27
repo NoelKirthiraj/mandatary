@@ -1,0 +1,44 @@
+cff-version: 1.2.0
+message: >-
+  If you use Mandatary, please cite the software and the working paper that specifies it.
+type: software
+title: "Mandatary: an agent identity, authorization and evidence gateway"
+version: 0.1.0
+date-released: "2026-11-27"
+license: Apache-2.0
+repository-code: https://github.com/NoelKirthiraj/mandatary
+abstract: >-
+  An Apache 2.0 reference implementation of an agent identity, authorization and evidence
+  gateway for Canadian regulated industries and the broader public sector: an identity
+  registry, a mandate and token issuer, a policy decision point, a human sign-off service
+  and a hash-chained evidence log.
+keywords:
+  - AI agents
+  - agent identity
+  - authorization
+  - audit evidence
+  - OAuth token exchange
+  - model risk management
+authors:
+  - family-names: Kirthiraj
+    given-names: Noel
+    affiliation: Independent Researcher
+    city: Toronto
+    country: CA
+preferred-citation:
+  type: report
+  title: >-
+    A Reference Architecture for Agent Identity, Authorization and Evidence in Canadian
+    Regulated Industries and the Broader Public Sector
+  authors:
+    - family-names: Kirthiraj
+      given-names: Noel
+      affiliation: Independent Researcher
+      city: Toronto
+      country: CA
+  year: 2026
+  month: 11
+  version: "1.0"
+  status: preprint
+  notes: Working paper, version 1.0, 24 November 2026.
+  url: https://github.com/NoelKirthiraj/mandatary/blob/main/docs/whitepaper.md

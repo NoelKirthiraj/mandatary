@@ -151,13 +151,13 @@ def test_the_gateway_sbom_validates_and_lists_runtime_dependencies_only() -> Non
 # Release workflow
 
 
-def workflow() -> dict[str, Any]:
+def workflow() -> dict[Any, Any]:
     return dict(yaml.safe_load(read(".github/workflows/release.yml")))
 
 
 def test_the_release_workflow_runs_on_version_tags_and_publishes_the_artefacts() -> None:
     wf = workflow()
-    triggers = wf.get("on") or wf.get(True)  # YAML 1.1 reads a bare "on" key as True
+    triggers = wf["on"] if "on" in wf else wf[True]  # YAML 1.1 reads a bare "on" key as True
     assert triggers["push"]["tags"] == ["v*"]
     steps = " ".join(json.dumps(step) for job in wf["jobs"].values() for step in job["steps"])
     for needed in ("uv build", "scripts/sbom.py", "gh release create", "CHANGELOG.md", "dist/"):

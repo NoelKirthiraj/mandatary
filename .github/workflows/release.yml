@@ -1,0 +1,59 @@
+# Copyright 2026 Noel Kirthiraj
+# SPDX-License-Identifier: Apache-2.0
+#
+# Publishes a GitHub release for each v* tag: the wheel, the source distribution, the gateway's
+# own CycloneDX SBOM, and the tag's CHANGELOG.md section as the notes. The conformance and
+# completeness reports are attached to the same release by the stack job in ci.yml. Whichever
+# workflow gets there first creates the release; the other adds to it.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    name: build and publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.0
+      - run: uv sync --frozen
+
+      - name: the tag matches the package version
+        run: |
+          version="$(uv run python -c 'import mandatary; print(mandatary.__version__)')"
+          test "v${version}" = "$GITHUB_REF_NAME" || { echo "tag $GITHUB_REF_NAME, package $version"; exit 1; }
+
+      - name: release notes from CHANGELOG.md
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          awk -v v="$version" '
+            index($0, "## [" v "]") == 1 { on = 1; next }
+            on && /^## \[/ { exit }
+            on { print }
+          ' CHANGELOG.md > release-notes.md
+          test -s release-notes.md || { echo "CHANGELOG.md has no section for $version"; exit 1; }
+
+      - name: build the wheel and source distribution
+        run: uv build --out-dir dist/
+
+      - name: the built wheel works outside the repository
+        run: uv run pytest -m build -q
+
+      - name: the gateway's own SBOM
+        run: uv run python scripts/sbom.py --out "dist/mandatary-${GITHUB_REF_NAME#v}.cdx.json"
+
+      - name: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="$GITHUB_REF_NAME"
+          gh release create "$tag" --verify-tag --title "Mandatary $tag" --notes-file release-notes.md \
+            || gh release edit "$tag" --title "Mandatary $tag" --notes-file release-notes.md --latest
+          gh release upload "$tag" dist/* --clobber

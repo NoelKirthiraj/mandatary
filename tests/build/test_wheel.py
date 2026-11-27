@@ -57,12 +57,18 @@ def test_an_installed_wheel_validates_and_loads_policy_outside_the_repository(wh
     elsewhere = tmp_path / "elsewhere"
     elsewhere.mkdir()
     check = subprocess.run(
-        [str(python), "-c",
-         "from mandatary import schemas, policy\n"
-         "try:\n    schemas.validate('task_mandate', {})\nexcept schemas.SchemaError: pass\n"
-         "print(policy.resolve_pack('bank-ap-reconciler').version)\n"
-         "import mandatary; print(mandatary.__version__)"],
-        cwd=elsewhere, capture_output=True, text=True, check=False,
+        [
+            str(python),
+            "-c",
+            "from mandatary import schemas, policy\n"
+            "try:\n    schemas.validate('task_mandate', {})\nexcept schemas.SchemaError: pass\n"
+            "print(policy.resolve_pack('bank-ap-reconciler').version)\n"
+            "import mandatary; print(mandatary.__version__)",
+        ],
+        cwd=elsewhere,
+        capture_output=True,
+        text=True,
+        check=False,
         env={"PATH": "/usr/bin:/bin", "HOME": str(tmp_path)},
     )
     assert check.returncode == 0, check.stderr

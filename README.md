@@ -1,5 +1,7 @@
 # Mandatary
 
+[Français](README.fr.md)
+
 An open reference implementation of agent identity, authorization and evidence for Canadian regulated industries and the broader public sector.
 
 Mandatary is a gateway that sits between agent runtimes and the tools they call. Every agent is a registered principal with a verifiable identity. Every task runs under a signed, time-bounded mandate. Every tool call is checked by a deterministic policy decision point outside the model. Every decision, approval and action is written to an append-only evidence log that an auditor can replay. The design is mapped to OSFI Guideline E-23, the Government of Canada AI Security Risk Management Framework and the Directive on Automated Decision-Making, with a crosswalk to United States and European Union instruments.
@@ -19,7 +21,7 @@ Milestones 1 to 7 are done: the walking skeleton, policy and limits, human sign-
 | 5 Identity federation | SPIFFE, Entra and Okta workload identity, configuration digest attestation, suspension on configuration change, principal-initiated kill | done |
 | 6 Evidence and exports | Task close and seals, offline verification bundles, E-23 inventory, CycloneDX AI-BOM, SIEM forwarding, OpenTelemetry, signing-key history | done |
 | 7 Threat scenarios and conformance | OWASP ASI01 to ASI10 and impersonation scenarios, a conformance check per compliance row and its report, evidence-completeness score, model-call recording, risk indicators | done |
-| 8 Public-sector scenario and release | Directive on ADM scenario, v1.0 release | planned |
+| 8 Public-sector scenario and release | Directive on ADM scenario, v0.1.0 release | in progress |
 
 ## Quick start
 
