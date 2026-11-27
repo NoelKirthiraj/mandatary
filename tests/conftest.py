@@ -26,6 +26,7 @@ import httpx2 as httpx
 import pytest
 from fastapi.testclient import TestClient
 from joserfc.jwk import ECKey
+from mandatary.attestation import sign_attestation
 from sqlalchemy import Engine
 
 from examples.demo_tools.app import TOOL_ATTRIBUTES, TOOLS
@@ -39,11 +40,14 @@ from mandatary.gateway import create_app
 from mandatary.identity.dev import DevIdentityAdapter
 from mandatary.keys import generate_key, public_jwk
 from mandatary.registry import config_digest
+from tests.idp import Issuers
 
 ISSUER = "http://testserver"
 TOOL_HOST = "http://tools.test"
 AGENT_ID = "spiffe://dev.mandatary/agent/ap-reconciler"
 TOOL_METADATA = TOOL_ATTRIBUTES
+# The gateway's application identifier at the enterprise identity providers (token audience).
+GATEWAY_APP = "api://mandatary-gateway"
 PRINCIPAL = {"sub": "controller@example.ca", "idp": "https://idp.example.ca", "auth_level": "phishing-resistant"}
 
 
@@ -115,6 +119,8 @@ class World:
     admin: AdminClient
     principal_key: ECKey
     ca: DevIdentityAdapter
+    issuers: Issuers
+    attester_key: ECKey
     clock: FakeClock = field(default_factory=FakeClock)
     tool_requests: list[httpx.Request] = field(default_factory=list)
     before_tool_call: list[Callable[[httpx.Request], None]] = field(default_factory=list)
@@ -150,6 +156,10 @@ class World:
     def sign(self, mandate: dict[str, Any], key: ECKey | None = None) -> dict[str, Any]:
         return mandate_mod.sign(mandate, key or self.principal_key)
 
+    def attest(self, agent_id: str, config: dict[str, Any] | None = None, **kwargs: Any) -> str:
+        """The deployment system's signed statement of the configuration this agent runs."""
+        return sign_attestation(agent_id, config_digest(config or agent_config()), self.attester_key, **kwargs)
+
     def agent(
         self,
         agent_id: str = AGENT_ID,
@@ -158,6 +168,7 @@ class World:
         svid_for: str | None = None,
         svid_key: ECKey | None = None,
     ) -> AgentClient:
+        """A dev-identity agent client, with a configuration attestation for ``config``."""
         key = key or generate_key()
         svid = self.ca.issue_svid(svid_for or agent_id, str((svid_key or key).thumbprint()), ISSUER)
         return AgentClient(
@@ -167,12 +178,26 @@ class World:
             config_digest=config_digest(config or agent_config()),
             http=self.gateway,
             agent_id=agent_id,
+            config_attestation=self.attest(agent_id, config),
         )
 
 
 @pytest.fixture
 def world(tmp_path: Path) -> Iterator[World]:
-    settings = Settings(issuer=ISSUER, database_url="sqlite://", dev_key_dir=tmp_path / "keys")
+    issuers = Issuers()
+    settings = Settings(
+        issuer=ISSUER,
+        database_url="sqlite://",
+        dev_key_dir=tmp_path / "keys",
+        identity_adapters="dev,spiffe,entra-fic,okta",
+        spiffe_trust_domain=issuers.spiffe.name,
+        spiffe_bundle_url=issuers.spiffe.bundle_url,
+        entra_authority=issuers.entra.authority,
+        entra_tenant_id=issuers.entra.tenant_id,
+        entra_audience=GATEWAY_APP,
+        okta_issuer=issuers.okta.issuer,
+        okta_audience=GATEWAY_APP,
+    )
     engine = make_engine(settings.database_url)
     holder: dict[str, TestClient] = {}
 
@@ -192,7 +217,14 @@ def world(tmp_path: Path) -> Iterator[World]:
 
     tool_http = httpx.Client(transport=httpx.MockTransport(route_to_tools))
     clock = FakeClock()
-    app = create_app(settings, engine=engine, tool_client=tool_http, create_tables=True, clock=clock.now)
+    app = create_app(
+        settings,
+        engine=engine,
+        tool_client=tool_http,
+        create_tables=True,
+        clock=clock.now,
+        identity_http=issuers.client(),
+    )
     gateway = TestClient(app)
     holder["gateway"] = gateway
     state = app.state.gateway
@@ -201,6 +233,8 @@ def world(tmp_path: Path) -> Iterator[World]:
         admin.register_tool(tool_id, audience, action, f"{TOOL_HOST}/invoke/{tool_id}", **TOOL_METADATA[tool_id])
     principal_key = generate_key()
     admin.register_principal(PRINCIPAL["sub"], PRINCIPAL["idp"], public_jwk(principal_key))
+    attester_key = generate_key()
+    admin.register_attester("deploy-pipeline", public_jwk(attester_key))
     yield World(
         settings=settings,
         engine=engine,
@@ -209,6 +243,8 @@ def world(tmp_path: Path) -> Iterator[World]:
         admin=admin,
         principal_key=principal_key,
         ca=DevIdentityAdapter.from_dir(settings.dev_key_dir),
+        issuers=issuers,
+        attester_key=attester_key,
         clock=clock,
         tool_requests=requests,
         before_tool_call=hooks,

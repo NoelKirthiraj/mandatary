@@ -20,15 +20,42 @@ services:
       timeout: 3s
       retries: 30
 
+  # Local stand-ins for SPIRE, Entra ID and Okta, for development and tests only. It issues
+  # credentials to anyone who asks; never trust it outside this compose file.
+  mock-idp:
+    image: mandatary:dev
+    build: .
+    command: ["uvicorn", "examples.mock_idp.app:create_app", "--factory", "--host", "0.0.0.0", "--port", "8090"]
+    environment:
+      MOCK_IDP_PUBLIC_URL: http://mock-idp:8090
+    ports:
+      - "8090:8090"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8090/healthz')"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
   gateway:
     build: .
     image: mandatary:dev
     depends_on:
       postgres:
         condition: service_healthy
+      mock-idp:
+        condition: service_healthy
     environment:
       MANDATARY_ISSUER: ${MANDATARY_ISSUER:-http://localhost:8080}
       MANDATARY_DATABASE_URL: postgresql+psycopg://mandatary:${MANDATARY_DB_PASSWORD:-mandatary-dev-only}@postgres:5432/mandatary
+      # Development identity federation: every adapter is enabled and trusts mock-idp below.
+      MANDATARY_IDENTITY_ADAPTERS: dev,spiffe,entra-fic,okta
+      MANDATARY_SPIFFE_TRUST_DOMAIN: example.org
+      MANDATARY_SPIFFE_BUNDLE_URL: http://mock-idp:8090/spiffe/bundle
+      MANDATARY_ENTRA_AUTHORITY: http://mock-idp:8090/entra
+      MANDATARY_ENTRA_TENANT_ID: 8a1f0c9e-0000-4000-8000-0000000000aa
+      MANDATARY_ENTRA_AUDIENCE: api://mandatary-gateway
+      MANDATARY_OKTA_ISSUER: http://mock-idp:8090/okta/oauth2/aus1mandatary
+      MANDATARY_OKTA_AUDIENCE: api://mandatary-gateway
     ports:
       - "8080:8080"
     volumes:

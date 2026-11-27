@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import time
 import uuid
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
@@ -32,15 +32,26 @@ from joserfc.errors import JoseError
 from joserfc.jwk import ECKey
 from joserfc.jwt import JWTClaimsRegistry
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from mandatary import evidence, replay, schemas
 from mandatary.argument_rules import ArgumentRuleError, validate_rules
+from mandatary.attestation import AttestationError, attester_kid, verify_attestation
 from mandatary.canonical import parse_time, utc_now
 from mandatary.config import Settings
-from mandatary.db import AgentRow, DelegationRow, MandateRow, PrincipalKeyRow, TaskRow, ToolRow
+from mandatary.db import (
+    AgentRow,
+    AttesterRow,
+    DelegationRow,
+    MandateRow,
+    PrincipalKeyRow,
+    TaskRow,
+    ToolRow,
+    WorkloadCredentialRow,
+)
 from mandatary.dpop import DPoPError, verify_proof
-from mandatary.identity import IdentityAdapter, IdentityError
+from mandatary.identity import IdentityAdapter, IdentityError, WorkloadIdentity
 from mandatary.keys import import_key
 from mandatary.mandate import MandateSignatureError, mandate_hash
 from mandatary.mandate import verify as verify_mandate_signature
@@ -82,7 +93,7 @@ def _check(condition: bool, rule: str, message: str) -> None:
 def issue_task(
     session: Session,
     settings: Settings,
-    identity: IdentityAdapter,
+    identity: Mapping[str, IdentityAdapter],
     signing_key: ECKey,
     *,
     mandate: dict[str, Any],
@@ -91,6 +102,7 @@ def issue_task(
     config_digest: str,
     request_url: str,
     approval_policies: Collection[str] = ("approval/default",),
+    config_attestation: str | None = None,
 ) -> IssuedTask:
     """Verify everything invariant 1 requires, then record and mint a task token."""
     corr_id = str(uuid.uuid4())
@@ -107,6 +119,7 @@ def issue_task(
             config_digest,
             request_url,
             approval_policies,
+            config_attestation,
         )
     except _Refusal as refusal:
         session.rollback()
@@ -135,7 +148,7 @@ def _is_uuid(value: Any) -> bool:
 def _issue(
     session: Session,
     settings: Settings,
-    identity: IdentityAdapter,
+    identity: Mapping[str, IdentityAdapter],
     signing_key: ECKey,
     corr_id: str,
     mandate: dict[str, Any],
@@ -144,6 +157,7 @@ def _issue(
     config_digest: str,
     request_url: str,
     approval_policies: Collection[str],
+    config_attestation: str | None,
 ) -> IssuedTask:
     # (a) The mandate is well formed and its signature verifies: under a key bound to its principal,
     # or, for a subagent's mandate, under the gateway's own key, as issued by delegation (ADR 0005).
@@ -204,36 +218,66 @@ def _issue(
         "this mandate has already been presented",
     )
 
-    # (b) The caller proves a workload identity and key that match the agent record.
+    # (b) The caller proves the workload identity registered for the agent, with a key bound to it,
+    # and a registered attester vouches for the configuration it runs (ADR 0006).
+    agent = session.get(AgentRow, mandate["agent_id"])
+    _check(agent is not None, "agent-not-registered", f"no registry record for {mandate['agent_id']}")
+    assert agent is not None
+    record = agent.record
+    registered = record["workload_identity"]
+    adapter = identity.get(registered["type"])
+    _check(
+        adapter is not None,
+        "identity-adapter-not-enabled",
+        f"this gateway does not accept {registered['type']} workload identities",
+    )
+    assert adapter is not None
     try:
-        workload = identity.verify(workload_credential, settings.audience)
+        workload = adapter.verify(workload_credential, settings.audience)
     except IdentityError as exc:
         raise _Refusal(exc.rule, str(exc)) from exc
     try:
         jkt = verify_proof(dpop_proof, "POST", request_url, settings.dpop_max_age_seconds)
     except DPoPError as exc:
         raise _Refusal(exc.rule, str(exc)) from exc
-    _check(jkt == workload.jkt, "workload-key-mismatch", "DPoP key is not the key bound to the workload credential")
+    if workload.key_bound:
+        _check(jkt == workload.jkt, "workload-key-mismatch", "DPoP key is not the key bound to the workload credential")
+    else:
+        _check(
+            bind_bearer_credential(session, workload, jkt, now),
+            "workload-credential-rebound",
+            "this workload credential was first presented with a different key",
+        )
     _check(
         replay.remember(session, dpop_proof, jkt, now, settings.dpop_max_age_seconds),
         "dpop-proof-replayed",
         "this DPoP proof has already been used",
     )
-    agent = session.get(AgentRow, mandate["agent_id"])
-    _check(agent is not None, "agent-not-registered", f"no registry record for {mandate['agent_id']}")
-    assert agent is not None
-    record = agent.record
     _check(record["lifecycle_state"] == "approved", "agent-not-approved", "agent lifecycle state is not approved")
-    registered = record["workload_identity"]
     _check(
-        registered["type"] == workload.type and registered["id"] == workload.id,
+        registered["id"] == workload.id,
         "workload-identity-mismatch",
         "caller's workload identity is not the one registered for this agent",
     )
+    if config_attestation is not None or settings.config_attestation == "required":
+        _check(config_attestation is not None, "config-attestation-missing", "a configuration attestation is required")
+        assert config_attestation is not None
+        try:
+            attester = session.get(AttesterRow, attester_kid(config_attestation))
+            _check(attester is not None, "config-attester-unknown", "the attestation is not from a registered attester")
+            assert attester is not None
+            attested = verify_attestation(config_attestation, import_key(attester.jwk), mandate["agent_id"])
+        except AttestationError as exc:
+            raise _Refusal(exc.rule, str(exc)) from exc
+        _check(
+            attested == config_digest,
+            "config-digest-mismatch",
+            "the configuration digest reported differs from the attested one",
+        )
     _check(
         config_digest == agent.config_digest,
         "config-digest-mismatch",
-        "caller's configuration digest differs from the registered configuration",
+        "the configuration digest differs from the registered, approved configuration",
     )
 
     # (c) Every permitted tool is in the agent's registered manifest and in the tool registry.
@@ -296,6 +340,25 @@ def _issue(
     token = jwt.encode({"alg": "ES256", "kid": signing_key.kid, "typ": TOKEN_TYP}, claims, signing_key)
     session.commit()
     return IssuedTask(corr_id=corr_id, task_token=token, expires_in=expires_at - issued_at, claims=claims)
+
+
+def bind_bearer_credential(session: Session, workload: WorkloadIdentity, jkt: str, now: datetime) -> bool:
+    """Bind a bearer workload credential to the first DPoP key it is presented with (ADR 0006).
+
+    True if this is that key. The binding is kept until the credential expires.
+    """
+    credential_id = workload.credential_id or ""
+    existing = session.get(WorkloadCredentialRow, credential_id)
+    if existing is not None:
+        return existing.jkt == jkt
+    expires = datetime.fromtimestamp(workload.expires_at, UTC) if workload.expires_at else now
+    try:
+        with session.begin_nested():
+            session.add(WorkloadCredentialRow(credential_id=credential_id, jkt=jkt, expires_at=expires))
+    except IntegrityError:
+        bound = session.get(WorkloadCredentialRow, credential_id)
+        return bound is not None and bound.jkt == jkt
+    return True
 
 
 class TokenInvalid(Exception):

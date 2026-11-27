@@ -56,6 +56,8 @@ class AgentClient:
     task_token: str | None = None
     corr_id: str | None = None
     agent_id: str | None = None
+    # A registered attester's statement of the configuration this agent runs (ADR 0006).
+    config_attestation: str | None = None
 
     def _url(self, path: str) -> str:
         return self.base_url.rstrip("/") + path
@@ -68,6 +70,7 @@ class AgentClient:
                 "mandate": mandate,
                 "config_digest": self.config_digest,
                 "workload_credential": self.workload_credential,
+                **({"config_attestation": self.config_attestation} if self.config_attestation else {}),
             },
             headers={"DPoP": create_proof(self.agent_key, "POST", url)},
         )
@@ -174,6 +177,16 @@ class AdminClient:
     def register_approver(self, sub: str, display_name: str, max_tier: int, jwk: dict[str, Any]) -> str:
         body = {"sub": sub, "display_name": display_name, "max_tier": max_tier, "jwk": jwk}
         return str(self._request("POST", "/v1/approvers", 201, body)["kid"])
+
+    def register_attester(self, name: str, jwk: dict[str, Any]) -> str:
+        return str(self._request("POST", "/v1/attesters", 201, {"name": name, "jwk": jwk})["kid"])
+
+    def update_config(self, agent_id: str, config: dict[str, Any], what: str) -> dict[str, Any]:
+        """Register a changed configuration; the agent is suspended and its running tasks revoked."""
+        return dict(self._request("POST", f"/v1/agents/{agent_id}/config", 200, {"config": config, "what": what}))
+
+    def approve_agent(self, agent_id: str, approved_by: str) -> dict[str, Any]:
+        return dict(self._request("POST", f"/v1/agents/{agent_id}/approve", 200, {"approved_by": approved_by}))
 
     def kill(self, corr_id: str, reason: str, expect: int = 200) -> dict[str, Any]:
         """Revoke a running task as the operator (invariant 7)."""

@@ -28,6 +28,7 @@ from typing import Any
 import httpx2 as httpx
 
 from mandatary import mandate as mandate_mod
+from mandatary.attestation import sign_attestation
 from mandatary.audit import TrustedKeys, signed_events, verify_signatures
 from mandatary.client import ApproverClient, GatewayError
 from mandatary.dpop import create_proof
@@ -77,7 +78,9 @@ def cmd_verify(args: argparse.Namespace) -> int:
             keys = TrustedKeys.from_file(Path(args.keys).read_text("utf-8"))
         elif not args.skip_signatures:
             keys = TrustedKeys.from_documents(
-                _fetch(f"{base}/v1/approvers", token)["approvers"], _fetch(f"{base}/.well-known/jwks.json", token)
+                _fetch(f"{base}/v1/approvers", token)["approvers"],
+                _fetch(f"{base}/.well-known/jwks.json", token),
+                _fetch(f"{base}/v1/principals", token)["principals"],
             )
     if args.corr_id and events and events[0].get("corr_id") != args.corr_id:
         print(f"FAIL events belong to {events[0].get('corr_id')}, not {args.corr_id}")
@@ -154,6 +157,11 @@ def cmd_sign_mandate(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_attest(args: argparse.Namespace) -> int:
+    print(sign_attestation(args.agent_id, args.config_digest, _load_private(args.key), ttl_seconds=args.ttl))
+    return 0
+
+
 def cmd_config_digest(args: argparse.Namespace) -> int:
     print(config_digest(_read_json(args.config)))
     return 0
@@ -220,6 +228,12 @@ def build_parser() -> argparse.ArgumentParser:
     svid.add_argument("--key-dir", default=default_key_dir)
     svid.add_argument("--ttl", type=int, default=3600)
     svid.set_defaults(func=cmd_svid)
+    attest = dev_sub.add_parser("attest", help="sign a configuration attestation, as a deployment pipeline would")
+    attest.add_argument("--key", required=True, help="the attester's private JWK file")
+    attest.add_argument("--agent-id", required=True)
+    attest.add_argument("--config-digest", required=True)
+    attest.add_argument("--ttl", type=int, default=3600)
+    attest.set_defaults(func=cmd_attest)
     dpop = dev_sub.add_parser("dpop", help="create a DPoP proof for one request")
     dpop.add_argument("--key", required=True)
     dpop.add_argument("--method", default="POST")

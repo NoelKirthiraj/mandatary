@@ -147,6 +147,25 @@ class DpopProofRow(Base):
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
 
 
+class AttesterRow(Base):
+    """Trust store: systems that may attest an agent's configuration digest (ADR 0006)."""
+
+    __tablename__ = "attesters"
+    kid: Mapped[str] = mapped_column(String(256), primary_key=True)
+    name: Mapped[str] = mapped_column(String(256))
+    jwk: Mapped[dict[str, Any]] = mapped_column(JSONType)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class WorkloadCredentialRow(Base):
+    """Bearer workload credentials already presented, and the DPoP key each was first bound to."""
+
+    __tablename__ = "workload_credentials"
+    credential_id: Mapped[str] = mapped_column(String(600), primary_key=True)
+    jkt: Mapped[str] = mapped_column(String(128))
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+
+
 class ApproverRow(Base):
     """Trust store: people who may sign approval decisions, up to ``max_tier``."""
 

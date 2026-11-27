@@ -8,7 +8,7 @@ The specification is the working paper in [`docs/whitepaper.md`](docs/whitepaper
 
 ## Status
 
-Milestones 1 to 4 are done: the walking skeleton, policy and limits, human sign-off, and exchange and delegation. Nothing here is production-ready: the gateway runs only with the dev identity adapter, which generates its own keys. See [`PLAN.md`](PLAN.md) for the milestones, their acceptance criteria and current status.
+Milestones 1 to 5 are done: the walking skeleton, policy and limits, human sign-off, exchange and delegation, and identity federation. Nothing here is production-ready. The development stack generates its own keys and trusts a mock identity provider. See [`PLAN.md`](PLAN.md) for the milestones, their acceptance criteria and current status.
 
 | Milestone | What it delivers | Status |
 | --- | --- | --- |
@@ -16,7 +16,7 @@ Milestones 1 to 4 are done: the walking skeleton, policy and limits, human sign-
 | 2 Policy and limits | Cedar schema and policy packs, cumulative limits, argument rules, impact tiers, escalate | done |
 | 3 Human sign-off | Approval queue routed by tier, approver console, timeouts with fallback, kill switch, signed approval events | done |
 | 4 Exchange and delegation | Per-tool exchanged tokens checked by tools, DPoP replay cache, attenuating delegation to subagents, revocation of every descendant, OpenAI Agents SDK and Google ADK examples | done |
-| 5 Identity federation | SPIFFE, Entra and Okta workload identity | planned |
+| 5 Identity federation | SPIFFE, Entra and Okta workload identity, configuration digest attestation, suspension on configuration change, principal-initiated kill | done |
 | 6 Evidence and exports | Hash-chained log, E-23 inventory export, replay | planned |
 | 7 Threat scenarios and conformance | OWASP ASI01 to ASI10 suite, conformance report | planned |
 | 8 Public-sector scenario and release | Directive on ADM scenario, v1.0 release | planned |
@@ -26,7 +26,7 @@ Milestones 1 to 4 are done: the walking skeleton, policy and limits, human sign-
 You need Docker with Compose, `curl` and `jq`. [`uv`](https://docs.astral.sh/uv/) is needed only to run the tests and the Python example.
 
 ```sh
-docker compose up -d --wait     # Postgres 16, the gateway on :8080, two demo tools
+docker compose up -d --wait     # Postgres 16, the gateway on :8080, two demo tools, mock-idp on :8090
 scripts/demo.sh                 # enrol, mandate, token, call, verify
 ```
 
@@ -102,12 +102,16 @@ curl -X POST localhost:8080/v1/agents -H "Authorization: Bearer $ADMIN" -H 'Cont
   -d @agent_record.json          # an agent_record without config_digest; see schemas/agent_record.schema.json
 ```
 
-**4. Provision the workload credential.** With the dev adapter, the operator obtains an SVID that binds the agent's workload identity to its key, as SPIRE registration would. Milestone 5 replaces this with SPIFFE, Entra and Okta.
+**4. Provision the workload credential and attest the configuration.** With the dev adapter, the operator obtains an SVID that binds the agent's workload identity to its key, as SPIRE registration would. In a deployment, the credential comes from SPIFFE, Entra or Okta instead; see [Identity](#identity). A registered attester, typically the deployment pipeline, then signs the digest of the configuration it deployed. The agent does not vouch for its own configuration.
 
 ```sh
 mandatary dev keygen --out agent.jwk
 curl -X POST localhost:8080/v1/dev/svid -H "Authorization: Bearer $ADMIN" -H 'Content-Type: application/json' \
   -d '{"workload_id":"spiffe://dev.mandatary/agent/ap-reconciler","jwk":<agent public JWK>}'
+mandatary dev keygen --out attester.jwk
+curl -X POST localhost:8080/v1/attesters -H "Authorization: Bearer $ADMIN" -H 'Content-Type: application/json' \
+  -d '{"name":"deploy-pipeline","jwk":<attester public JWK>}'
+mandatary dev attest --key attester.jwk --agent-id spiffe://dev.mandatary/agent/ap-reconciler --config-digest sha256:...
 ```
 
 **5. The principal signs a mandate** (`schemas/task_mandate.schema.json`; the signature is a detached ES256 JWS over the canonical JSON of the other members). Its `limits` and `argument_rules` bound what the task may do; see [Policy](#policy).
@@ -116,12 +120,13 @@ curl -X POST localhost:8080/v1/dev/svid -H "Authorization: Bearer $ADMIN" -H 'Co
 mandatary mandate sign mandate.json --key principal.jwk > signed-mandate.json
 ```
 
-**6. The agent requests a task token**, presenting the mandate, its workload credential, its current configuration digest and a DPoP proof made with the key the credential is bound to.
+**6. The agent requests a task token**, presenting the mandate, its workload credential, its configuration digest with the attester's statement of it, and a DPoP proof made with the key the credential is bound to.
 
 ```sh
 curl -X POST localhost:8080/v1/tasks -H 'Content-Type: application/json' \
   -H "DPoP: $(mandatary dev dpop --key agent.jwk --url http://localhost:8080/v1/tasks)" \
-  -d '{"mandate":<signed mandate>,"config_digest":"sha256:...","workload_credential":"<SVID>"}'
+  -d '{"mandate":<signed mandate>,"config_digest":"sha256:...","workload_credential":"<SVID>",
+       "config_attestation":"<attester statement>"}'
 # -> {"task_token":"...","token_type":"DPoP","expires_in":900,"corr_id":"..."}
 ```
 
@@ -186,6 +191,21 @@ An escalated call is suspended, not refused ([ADR 0002](docs/adr/0002-human-sign
 - **Tool outcomes.** Each `tool_result` event records the tool's status and a digest of its response, never the response itself ([ADR 0003](docs/adr/0003-record-tool-outcomes-as-digests.md)).
 - **Evidence.** Every outcome is an `approval` event whose `sig` verifies under the approver's registered key or, for timeouts and admin kills, the gateway's published key. A kill also writes a `revocation` event before it takes effect.
 
+## Identity
+
+Every agent has exactly one identity, bound to its workload and its approved configuration (R1, [ADR 0006](docs/adr/0006-workload-identity-federation-and-config-attestation.md)).
+
+- **Adapters.** The agent record's `workload_identity.type` chooses the adapter that verifies the credential. A gateway enables any of them with `MANDATARY_IDENTITY_ADAPTERS`:
+  - **`spiffe`:** an **X.509-SVID** is the recommended credential: its chain is verified to the trust domain's bundle, and the agent proves possession with the SVID's own key. A **JWT-SVID** is also accepted. The bundle comes from `MANDATARY_SPIFFE_BUNDLE_URL` for trust domain `MANDATARY_SPIFFE_TRUST_DOMAIN`.
+  - **`entra-fic`:** an Entra ID app-only access token, from workload identity federation, for the gateway's audience. The identity is the service principal's `oid`. Configure `MANDATARY_ENTRA_TENANT_ID`, `MANDATARY_ENTRA_AUDIENCE` and optionally `MANDATARY_ENTRA_AUTHORITY`.
+  - **`okta`:** an Okta client-credentials access token. The identity is the client ID. A DPoP-bound Okta token must be proven with its key. Configure `MANDATARY_OKTA_ISSUER` and `MANDATARY_OKTA_AUDIENCE`.
+  - **`dev`:** the local development CA.
+- **Bearer credentials.** JWT-SVIDs and provider tokens without a key binding are bound to the first DPoP key they're presented with, and refused with any other. They're also refused once older than `MANDATARY_WORKLOAD_TOKEN_MAX_AGE_SECONDS`, default 600. This is weaker than an X.509-SVID; prefer key-bound credentials where you can.
+- **Configuration attestation.** A registered attester signs the configuration digest the agent runs. The gateway refuses a token if the statement is missing, unregistered, invalid, expired, for another agent, or for a digest other than the registered and approved one. It's required by default (`MANDATARY_CONFIG_ATTESTATION`).
+- **Configuration changes.** `POST /v1/agents/{id}/config` records the new configuration in the lineage, suspends the agent, and revokes its running tasks and their subagents. `POST /v1/agents/{id}/approve` approves it again.
+- **Principal kill.** A principal can kill a task running under their mandate by signing the kill with their mandate-signing key.
+- **Local issuers.** The Compose stack runs `mock-idp` on port 8090, a stand-in for SPIRE, Entra and Okta. The gateway trusts it so the federated flows can be exercised end to end. It issues credentials to anyone who asks: development only.
+
 ## Delegation
 
 A subagent gets its authority only from its parent, and never more than its parent has (invariant 5, [ADR 0005](docs/adr/0005-delegation-and-exchange.md)).
@@ -204,7 +224,7 @@ A subagent gets its authority only from its parent, and never more than its pare
 
 ## Refusals
 
-When the gateway refuses a request before the policy decision point runs, it records a `decision` event with `policy_version` `issuer-checks@m1` and the failed check in `rules_fired` ([ADR 0001](docs/adr/0001-record-gateway-refusals-as-decision-events.md)). Token issuance checks run in this order: `mandate-schema-invalid`, `mandate-signer-unknown`, `mandate-signer-not-principal`, `delegation-not-issued-by-gateway`, `mandate-revoked`, `mandate-signature-invalid`, `argument-rule-invalid`, `approval-policy-unknown`, `mandate-not-yet-valid`, `mandate-expired`, `mandate-replayed`, `workload-credential-invalid`, `dpop-proof-invalid`, `workload-key-mismatch`, `dpop-proof-replayed`, `agent-not-registered`, `agent-not-approved`, `workload-identity-mismatch`, `config-digest-mismatch`, `tool-not-in-manifest`, `tool-not-registered`. Invocation checks: `task-not-active`, `dpop-proof-invalid`, `token-sender-mismatch`, `dpop-proof-replayed`, `task-token-invalid`, `agent-config-changed`. Refused approval attempts are recorded with `policy_version` `approval-checks@m3`: `approval-payload-mismatch`, `approval-stale`, `approver-tier-insufficient`, `approver-is-principal`.
+When the gateway refuses a request before the policy decision point runs, it records a `decision` event with `policy_version` `issuer-checks@m1` and the failed check in `rules_fired` ([ADR 0001](docs/adr/0001-record-gateway-refusals-as-decision-events.md)). Token issuance checks run in this order: `mandate-schema-invalid`, `mandate-signer-unknown`, `mandate-signer-not-principal`, `delegation-not-issued-by-gateway`, `mandate-revoked`, `mandate-signature-invalid`, `argument-rule-invalid`, `approval-policy-unknown`, `mandate-not-yet-valid`, `mandate-expired`, `mandate-replayed`, `agent-not-registered`, `identity-adapter-not-enabled`, `workload-credential-invalid`, `dpop-proof-invalid`, `workload-key-mismatch`, `workload-credential-rebound`, `dpop-proof-replayed`, `agent-not-approved`, `workload-identity-mismatch`, `config-attestation-missing`, `config-attester-unknown`, `config-attestation-invalid`, `config-attestation-mismatch`, `config-attestation-expired`, `config-digest-mismatch`, `tool-not-in-manifest`, `tool-not-registered`. Invocation checks: `task-not-active`, `dpop-proof-invalid`, `token-sender-mismatch`, `dpop-proof-replayed`, `task-token-invalid`, `agent-config-changed`. Refused approval attempts are recorded with `policy_version` `approval-checks@m3`: `approval-payload-mismatch`, `approval-stale`, `approver-tier-insufficient`, `approver-is-principal`.
 
 ## Development
 
@@ -229,7 +249,7 @@ src/mandatary/   the gateway: registry, issuer, policy decision point, evidence 
 policies/        policy packs (the bank-ap-reconciler example) and their test cases
 alembic/         database migrations
 console/         the approver console (React, Vite), served by the gateway at /console
-examples/        demo tools, the shared scenario and the Claude, OpenAI and Google runtime examples
+examples/        demo tools, mock-idp, the shared scenario and the Claude, OpenAI and Google runtime examples
 scripts/demo.sh  the end-to-end walkthrough
 tests/           unit tests (no network) and integration tests (against docker compose)
 ```

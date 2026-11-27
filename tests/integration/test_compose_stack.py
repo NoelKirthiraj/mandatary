@@ -28,6 +28,7 @@ from typing import Any
 import pytest
 
 from mandatary import mandate as mandate_mod
+from mandatary.attestation import sign_attestation
 from mandatary.canonical import isoformat, utc_now
 from mandatary.cli import main as cli_main
 from mandatary.client import AdminClient, AgentClient, ApproverClient, GatewayError
@@ -56,6 +57,9 @@ def compose(*args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(["docker", "compose", *args], capture_output=True, text=True, check=False)
 
 
+ATTESTER = generate_key()
+
+
 @pytest.fixture(scope="module")
 def admin() -> AdminClient:
     if not URL:
@@ -65,6 +69,7 @@ def admin() -> AdminClient:
         or compose("exec", "-T", "gateway", "cat", "/var/lib/mandatary/admin-token").stdout.strip()
     )
     client = AdminClient(URL, token)
+    client.register_attester(f"it-pipeline-{uuid.uuid4().hex[:6]}", public_jwk(ATTESTER))
     for tool_id, (audience, action, metadata) in TOOLS.items():
         try:
             client.register_tool(tool_id, audience, action, f"http://tools:8081/invoke/{tool_id}", **metadata)
@@ -115,7 +120,14 @@ def start_task(admin: AdminClient, permitted: list[str], limits: dict[str, Any] 
         },
         principal_key,
     )
-    agent = AgentClient(URL, key, admin.dev_svid(agent_id, public_jwk(key)), config_digest(config))
+    agent = AgentClient(
+        URL,
+        key,
+        admin.dev_svid(agent_id, public_jwk(key)),
+        config_digest(config),
+        agent_id=agent_id,
+        config_attestation=sign_attestation(agent_id, config_digest(config), ATTESTER),
+    )
     agent.start_task(mandate)
     return agent
 

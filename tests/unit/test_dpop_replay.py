@@ -52,6 +52,7 @@ def test_a_token_request_proof_cannot_be_replayed(world: World) -> None:
             "mandate": world.sign(unsigned_mandate(agent_id=agent.agent_id)),
             "config_digest": agent.config_digest,
             "workload_credential": agent.workload_credential,
+            "config_attestation": agent.config_attestation,
         },
         headers={"DPoP": proof},
     )
@@ -62,6 +63,7 @@ def test_a_token_request_proof_cannot_be_replayed(world: World) -> None:
             "mandate": world.sign(unsigned_mandate(agent_id=agent.agent_id)),
             "config_digest": agent.config_digest,
             "workload_credential": agent.workload_credential,
+            "config_attestation": agent.config_attestation,
         },
         headers={"DPoP": proof},
     )

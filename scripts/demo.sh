@@ -75,10 +75,16 @@ ENROLMENT="$(post /v1/agents "$(jq -nc --arg id "$AGENT_ID" --argjson c "$CONFIG
 echo "$ENROLMENT" | jq -c '{agent_id: .agent.agent_id, config_digest: .agent.config_digest, enrol_corr_id: .corr_id}'
 [[ "$(echo "$ENROLMENT" | jq -r .agent.config_digest)" == "$CONFIG_DIGEST" ]]
 
-step "4. Provision the agent's workload credential (dev adapter: an SVID bound to its key)"
+step "4. Provision the agent's workload credential, and have the deployment pipeline attest its configuration"
 SVID="$(post /v1/dev/svid "$(jq -nc --arg id "$AGENT_ID" --argjson k "$AGENT_JWK" '{workload_id:$id, jwk:$k}')" \
     201 "${ADMIN[@]}" | jq -r .svid)"
 echo "SVID issued for ${AGENT_ID}"
+# The agent does not vouch for its own configuration: a registered attester (here, the demo
+# standing in for a deployment pipeline) signs the digest of what it deployed.
+ATTESTER_JWK="$(cli dev keygen --out "${KEYS}/attester-${RUN_ID}.jwk")"
+post /v1/attesters "$(jq -nc --arg n "deploy-pipeline-${RUN_ID}" --argjson k "$ATTESTER_JWK" '{name:$n, jwk:$k}')" \
+  201 "${ADMIN[@]}" | jq -c '{attester: .name}'
+ATTESTATION="$(cli dev attest --key "${KEYS}/attester-${RUN_ID}.jwk" --agent-id "$AGENT_ID" --config-digest "$CONFIG_DIGEST")"
 
 step "5. The principal signs a mandate: both tools, at most 15,000 CAD and 10 calls"
 NOW="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -95,9 +101,9 @@ MANDATE="$(jq -nc --arg m "$MANDATE_ID" --arg a "$AGENT_ID" --arg s "$PRINCIPAL_
   | cli mandate sign - --key "${KEYS}/principal-${RUN_ID}.jwk")"
 echo "$MANDATE" | jq -c '{mandate_id, permitted_tools, expires, signature: {alg: .signature.alg, kid: .signature.kid}}'
 
-step "6. The agent presents mandate, credential and DPoP proof; the gateway issues a task token"
-TASK="$(post /v1/tasks "$(jq -nc --argjson m "$MANDATE" --arg d "$CONFIG_DIGEST" --arg w "$SVID" \
-    '{mandate:$m, config_digest:$d, workload_credential:$w}')" 201 \
+step "6. The agent presents mandate, credential, attestation and DPoP proof; the gateway issues a task token"
+TASK="$(post /v1/tasks "$(jq -nc --argjson m "$MANDATE" --arg d "$CONFIG_DIGEST" --arg w "$SVID" --arg a "$ATTESTATION" \
+    '{mandate:$m, config_digest:$d, workload_credential:$w, config_attestation:$a}')" 201 \
   -H "DPoP: $(cli dev dpop --key "${KEYS}/agent-${RUN_ID}.jwk" --url "${GATEWAY}/v1/tasks")")"
 TOKEN="$(echo "$TASK" | jq -r .task_token)"
 CORR_ID="$(echo "$TASK" | jq -r .corr_id)"
@@ -172,8 +178,9 @@ CHILD_MANDATE="$(post /v1/delegations "$(jq -nc --arg a "$CHILD_ID" --arg ex "$E
 echo "$CHILD_MANDATE" | jq -c '{mandate_id, parent_mandate_id, permitted_tools, limits, signed_by: .signature.kid}'
 
 step "15. The subagent starts its own task and looks up an invoice"
+CHILD_ATTESTATION="$(cli dev attest --key "${KEYS}/attester-${RUN_ID}.jwk" --agent-id "$CHILD_ID" --config-digest "$CHILD_DIGEST")"
 CHILD_TASK="$(post /v1/tasks "$(jq -nc --argjson m "$CHILD_MANDATE" --arg d "$CHILD_DIGEST" --arg w "$CHILD_SVID" \
-    '{mandate:$m, config_digest:$d, workload_credential:$w}')" 201 \
+    --arg a "$CHILD_ATTESTATION" '{mandate:$m, config_digest:$d, workload_credential:$w, config_attestation:$a}')" 201 \
   -H "DPoP: $(cli dev dpop --key "${KEYS}/child-${RUN_ID}.jwk" --url "${GATEWAY}/v1/tasks")")"
 CHILD_TOKEN="$(echo "$CHILD_TASK" | jq -r .task_token)"
 CHILD_CORR="$(echo "$CHILD_TASK" | jq -r .corr_id)"

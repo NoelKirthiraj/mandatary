@@ -31,6 +31,7 @@ import pytest
 from joserfc import jws
 
 from mandatary import mandate as mandate_mod
+from mandatary.attestation import sign_attestation
 from mandatary.canonical import isoformat, utc_now
 from mandatary.client import AdminClient, AgentClient, GatewayError
 from mandatary.evidence import verify_chain
@@ -119,7 +120,16 @@ def escalated_payment(admin: AdminClient) -> tuple[AgentClient, str]:
         },
         principal_key,
     )
-    agent = AgentClient(URL, agent_key, admin.dev_svid(agent_id, public_jwk(agent_key)), config_digest(config))
+    attester = generate_key()
+    admin.register_attester(f"e2e-pipeline-{uuid.uuid4().hex[:6]}", public_jwk(attester))
+    agent = AgentClient(
+        URL,
+        agent_key,
+        admin.dev_svid(agent_id, public_jwk(agent_key)),
+        config_digest(config),
+        agent_id=agent_id,
+        config_attestation=sign_attestation(agent_id, config_digest(config), attester),
+    )
     agent.start_task(mandate)
     assert agent.invoke("invoices.lookup", {"invoice_id": "INV-1001"})[0] == 200
     status, body = agent.invoke(

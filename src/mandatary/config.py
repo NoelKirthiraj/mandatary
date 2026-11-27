@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Literal
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -35,7 +36,21 @@ class Settings(BaseSettings):
     signing_key: str | None = None
     # Bearer token for registry and evidence administration. When unset, the dev adapter generates one.
     admin_token: str | None = None
-    identity_adapter: str = "dev"
+    # Workload identity adapters to enable, comma-separated: dev, spiffe, entra-fic, okta. An agent's
+    # record names its type; the matching adapter verifies its credential.
+    identity_adapters: str = "dev"
+    spiffe_trust_domain: str | None = None
+    spiffe_bundle_url: str | None = None
+    entra_authority: str = "https://login.microsoftonline.com"
+    entra_tenant_id: str | None = None
+    entra_audience: str | None = None
+    okta_issuer: str | None = None
+    okta_audience: str | None = None
+    # Bearer workload tokens (JWT-SVIDs, Entra and Okta tokens) older than this are refused.
+    workload_token_max_age_seconds: int = 600
+    # "required": a token request must carry a registered attester's statement of the agent's
+    # configuration digest. "optional": the agent's own report is accepted when there is none.
+    config_attestation: Literal["required", "optional"] = "required"
     # Policy pack: a directory path, or a name under policies/ (MANDATARY_POLICY_DIR). "core" alone is allowed.
     policy_pack: str = "bank-ap-reconciler"
     task_token_ttl_seconds: int = 900

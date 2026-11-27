@@ -39,6 +39,7 @@ from typing import Any
 
 from examples.demo_tools.app import TOOL_ATTRIBUTES, TOOLS
 from mandatary import mandate as mandate_mod
+from mandatary.attestation import sign_attestation
 from mandatary.audit import TrustedKeys, verify_signatures
 from mandatary.canonical import isoformat, sha256_digest, utc_now
 from mandatary.client import AdminClient, AgentClient, GatewayError
@@ -67,6 +68,8 @@ class Scenario:
         self.runtime, self.mode, self.gateway, self.tools_url = runtime, mode, gateway, tools_url
         self.model = model
         self.admin = AdminClient(gateway, admin_token)
+        self.attester_key = generate_key()
+        self.attester_registered = False
         self.calls: list[dict[str, Any]] = []
         self.agent: AgentClient | None = None
 
@@ -106,6 +109,11 @@ class Scenario:
                     raise
 
     def _enrol(self, name: str, manifest: list[str]) -> AgentClient:
+        if not self.attester_registered:
+            self.admin.register_attester(
+                f"{self.runtime}-pipeline-{uuid.uuid4().hex[:6]}", public_jwk(self.attester_key)
+            )
+            self.attester_registered = True
         agent_id = f"spiffe://dev.mandatary/agent/{self.runtime}-{name}-{uuid.uuid4().hex[:8]}"
         config = {
             "system_prompt_digest": sha256_digest(SYSTEM_PROMPT.encode("utf-8")),
@@ -127,8 +135,15 @@ class Scenario:
             }
         )
         key = generate_key()
+        digest = config_digest(config)
         return AgentClient(
-            self.gateway, key, self.admin.dev_svid(agent_id, public_jwk(key)), config_digest(config), agent_id=agent_id
+            self.gateway,
+            key,
+            self.admin.dev_svid(agent_id, public_jwk(key)),
+            digest,
+            agent_id=agent_id,
+            # The operator, standing in for the deployment pipeline, attests what it deployed.
+            config_attestation=sign_attestation(agent_id, digest, self.attester_key),
         )
 
     def setup(self) -> AgentClient:
@@ -213,7 +228,7 @@ class Scenario:
         self.admin.kill(parent_corr, "end of scenario")
         after_kill = child.invoke("invoices.lookup", {"invoice_id": "INV-1002"})[1].get("error", "not refused")
 
-        keys = TrustedKeys.from_documents(self._approvers(), self._jwks())
+        keys = TrustedKeys.from_documents(self._approvers(), self._jwks(), self._principals())
         chains = [self.admin.evidence(parent_corr), self.admin.evidence(child.corr_id or "")]
         chain_ok = all(verify_chain(c).ok for c in chains)
         signature_problems = [p for c in chains for p in verify_signatures(c, keys)]
@@ -258,6 +273,12 @@ class Scenario:
             self.gateway.rstrip("/") + "/v1/approvers", headers={"Authorization": f"Bearer {self.admin.admin_token}"}
         )
         return list(response.json()["approvers"])
+
+    def _principals(self) -> list[dict[str, Any]]:
+        response = self.admin.http.get(
+            self.gateway.rstrip("/") + "/v1/principals", headers={"Authorization": f"Bearer {self.admin.admin_token}"}
+        )
+        return list(response.json()["principals"])
 
     def _jwks(self) -> dict[str, Any]:
         return dict(self.admin.http.get(self.gateway.rstrip("/") + "/.well-known/jwks.json").json())

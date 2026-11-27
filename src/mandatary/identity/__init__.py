@@ -32,13 +32,22 @@ class WorkloadIdentity:
     """A verified workload identity.
 
     ``type`` and ``id`` are compared with the agent record's ``workload_identity``.
-    ``jkt`` is the thumbprint of the key the workload proved possession of; task tokens
-    are bound to it.
+
+    A key-bound credential (dev SVID, X.509-SVID, an OIDC token with ``cnf.jkt``) names the key
+    the workload must prove with DPoP, in ``jkt``. A bearer credential (JWT-SVID, an Entra or Okta
+    token without ``cnf``) has ``jkt`` None and a ``credential_id``: the gateway binds it to the
+    first DPoP key it is presented with and refuses it with any other (ADR 0006).
     """
 
     type: str
     id: str
-    jkt: str
+    jkt: str | None
+    credential_id: str | None = None
+    expires_at: int | None = None
+
+    @property
+    def key_bound(self) -> bool:
+        return self.jkt is not None
 
 
 class IdentityAdapter(Protocol):

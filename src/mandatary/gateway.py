@@ -42,9 +42,11 @@ from mandatary.config import Settings
 from mandatary.db import (
     AgentRow,
     ApproverRow,
+    AttesterRow,
     Base,
     MandateRow,
     PolicyVersionRow,
+    PrincipalKeyRow,
     TaskRow,
     ToolRow,
     make_engine,
@@ -55,6 +57,8 @@ from mandatary.dpop import DPoPError, verify_proof
 from mandatary.execution import Subject, action_record, build_invocation, execute
 from mandatary.identity import IdentityAdapter
 from mandatary.identity.dev import DevIdentityAdapter
+from mandatary.identity.oidc import EntraAdapter, OktaAdapter
+from mandatary.identity.spiffe import SpiffeAdapter
 from mandatary.issuer import (
     ISSUER_CHECKS_VERSION,
     IssuanceDenied,
@@ -64,7 +68,15 @@ from mandatary.issuer import (
 )
 from mandatary.keys import import_key, load_admin_token, load_signing_key, public_jwk, thumbprint
 from mandatary.policy import Policy, decide, resolve_pack
-from mandatary.registry import RegistryError, enrol_agent, register_principal_key, register_tool
+from mandatary.registry import (
+    RegistryError,
+    approve_agent,
+    enrol_agent,
+    register_attester,
+    register_principal_key,
+    register_tool,
+    update_config,
+)
 from mandatary.signoff import Signoff, SignoffError
 
 logger = logging.getLogger(__name__)
@@ -76,7 +88,7 @@ class GatewayState:
     sessions: sessionmaker[Any]
     signing_key: ECKey
     admin_token: str
-    identity: IdentityAdapter
+    identity: dict[str, IdentityAdapter]
     policy: Policy
     tool_client: httpx.Client
     signoff: Signoff
@@ -123,6 +135,22 @@ class TaskRequest(BaseModel):
     mandate: dict[str, Any]
     config_digest: str
     workload_credential: str
+    # A registered attester's signed statement of the configuration the agent runs (ADR 0006).
+    config_attestation: str | None = None
+
+
+class AttesterRegistration(BaseModel):
+    name: str = Field(min_length=1)
+    jwk: dict[str, Any]
+
+
+class ConfigChange(BaseModel):
+    config: dict[str, Any]
+    what: str = Field(min_length=1, max_length=1000)
+
+
+class AgentApproval(BaseModel):
+    approved_by: str = Field(min_length=1)
 
 
 class InvokeRequest(BaseModel):
@@ -182,15 +210,15 @@ def create_app(
     tool_client: httpx.Client | None = None,
     create_tables: bool | None = None,
     clock: Callable[[], datetime] = utc_now,
+    identity_http: httpx.Client | None = None,
 ) -> FastAPI:
     settings = settings or Settings()
     engine = engine or make_engine(settings.database_url)
     # Postgres is migrated by Alembic; SQLite (unit tests, quick local runs) is created directly.
     if create_tables if create_tables is not None else engine.dialect.name == "sqlite":
         Base.metadata.create_all(engine)
-    if settings.identity_adapter != "dev":
-        raise ValueError(f"identity adapter {settings.identity_adapter!r} arrives with milestone 5")
     dev_identity = DevIdentityAdapter.from_dir(settings.dev_key_dir)
+    identities = build_identity_adapters(settings, dev_identity, identity_http or httpx.Client(timeout=10.0))
     policy = resolve_pack(settings.policy_pack)
     _record_policy_version(make_sessionmaker(engine), policy)
     signing_key = load_signing_key(settings.signing_key, settings.dev_key_dir)
@@ -200,7 +228,7 @@ def create_app(
         sessions=make_sessionmaker(engine),
         signing_key=signing_key,
         admin_token=load_admin_token(settings.admin_token, settings.dev_key_dir),
-        identity=dev_identity,
+        identity=identities,
         policy=policy,
         tool_client=tools_http,
         signoff=Signoff(settings, signing_key, policy, tools_http, clock),
@@ -252,6 +280,33 @@ def create_app(
             raise _error(exc.status, exc.rule, str(exc)) from exc
         return {"agent": stored, "corr_id": corr_id}
 
+    @app.post("/v1/agents/{agent_id:path}/config")
+    def post_agent_config(agent_id: str, body: ConfigChange, session: DB, actor: Admin) -> dict[str, Any]:
+        """Register a changed configuration: lineage, suspension, and revocation of running tasks."""
+        try:
+            record, corr_id = update_config(session, agent_id, body.config, body.what, actor)
+        except RegistryError as exc:
+            raise _error(exc.status, exc.rule, str(exc)) from exc
+        running = session.scalars(
+            select(TaskRow.corr_id).where(TaskRow.agent_id == agent_id, TaskRow.state == "active")
+        ).all()
+        revoked = 0
+        for task_corr in running:
+            try:
+                state.signoff.kill(session, task_corr, "agent configuration changed", None, admin=True)
+                revoked += 1
+            except SignoffError:  # already killed by an ancestor's cascade
+                session.rollback()
+        return {**record, "corr_id": corr_id, "tasks_revoked": revoked}
+
+    @app.post("/v1/agents/{agent_id:path}/approve")
+    def post_agent_approval(agent_id: str, body: AgentApproval, session: DB, _: Admin) -> dict[str, Any]:
+        try:
+            record, corr_id = approve_agent(session, agent_id, body.approved_by)
+        except RegistryError as exc:
+            raise _error(exc.status, exc.rule, str(exc)) from exc
+        return {**record, "corr_id": corr_id}
+
     @app.get("/v1/agents/{agent_id:path}")
     def get_agent(agent_id: str, session: DB, _: Admin) -> dict[str, Any]:
         row = session.get(AgentRow, agent_id)
@@ -283,6 +338,25 @@ def create_app(
         except RegistryError as exc:
             raise _error(exc.status, exc.rule, str(exc)) from exc
         return {"kid": kid, "sub": body.sub, "idp": body.idp}
+
+    @app.get("/v1/principals")
+    def list_principals(session: DB, _: Admin) -> dict[str, Any]:
+        """Every principal key ever registered, so mandates and principal kills can be verified."""
+        rows = session.scalars(select(PrincipalKeyRow).order_by(PrincipalKeyRow.created_at))
+        return {"principals": [{"kid": r.kid, "sub": r.sub, "idp": r.idp, "jwk": r.jwk} for r in rows]}
+
+    @app.post("/v1/attesters", status_code=201)
+    def post_attester(body: AttesterRegistration, session: DB, _: Admin) -> dict[str, Any]:
+        try:
+            kid = register_attester(session, body.name, body.jwk)
+        except RegistryError as exc:
+            raise _error(exc.status, exc.rule, str(exc)) from exc
+        return {"kid": kid, "name": body.name}
+
+    @app.get("/v1/attesters")
+    def list_attesters(session: DB, _: Admin) -> dict[str, Any]:
+        rows = session.scalars(select(AttesterRow).order_by(AttesterRow.created_at))
+        return {"attesters": [{"kid": r.kid, "name": r.name, "jwk": r.jwk} for r in rows]}
 
     @app.post("/v1/dev/svid", status_code=201)
     def post_dev_svid(body: DevSvidRequest, _: Admin) -> dict[str, str]:
@@ -316,6 +390,7 @@ def create_app(
                 config_digest=body.config_digest,
                 request_url=url_for("/v1/tasks"),
                 approval_policies=state.policy.approval_policies.keys(),
+                config_attestation=body.config_attestation,
             )
         except IssuanceDenied as exc:
             raise _error(403, exc.rule, str(exc), exc.corr_id) from exc
@@ -587,6 +662,40 @@ def create_app(
         return {"corr_id": corr_id, "events": events}
 
     return app
+
+
+def build_identity_adapters(
+    settings: Settings, dev: DevIdentityAdapter, http: httpx.Client
+) -> dict[str, IdentityAdapter]:
+    """The workload identity adapters this gateway accepts, keyed by agent record identity type."""
+    enabled = {name.strip() for name in settings.identity_adapters.split(",") if name.strip()}
+    unknown = enabled - {"dev", "spiffe", "entra-fic", "okta"}
+    if unknown:
+        raise ValueError(f"unknown identity adapters: {sorted(unknown)}")
+    adapters: dict[str, IdentityAdapter] = {}
+    if "dev" in enabled:
+        adapters["dev"] = dev
+    if "spiffe" in enabled:
+        if not settings.spiffe_trust_domain or not settings.spiffe_bundle_url:
+            raise ValueError("the spiffe adapter needs MANDATARY_SPIFFE_TRUST_DOMAIN and MANDATARY_SPIFFE_BUNDLE_URL")
+        adapters["spiffe"] = SpiffeAdapter(settings.spiffe_trust_domain, settings.spiffe_bundle_url, http)
+    if "entra-fic" in enabled:
+        if not settings.entra_tenant_id or not settings.entra_audience:
+            raise ValueError("the entra-fic adapter needs MANDATARY_ENTRA_TENANT_ID and MANDATARY_ENTRA_AUDIENCE")
+        adapters["entra-fic"] = EntraAdapter(
+            settings.entra_authority,
+            settings.entra_tenant_id,
+            settings.entra_audience,
+            http,
+            settings.workload_token_max_age_seconds,
+        )
+    if "okta" in enabled:
+        if not settings.okta_issuer or not settings.okta_audience:
+            raise ValueError("the okta adapter needs MANDATARY_OKTA_ISSUER and MANDATARY_OKTA_AUDIENCE")
+        adapters["okta"] = OktaAdapter(
+            settings.okta_issuer, settings.okta_audience, http, settings.workload_token_max_age_seconds
+        )
+    return adapters
 
 
 def console_dir(settings: Settings) -> Path | None:

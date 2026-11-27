@@ -22,6 +22,7 @@ COPY alembic ./alembic
 COPY alembic.ini ./
 COPY examples/__init__.py ./examples/__init__.py
 COPY examples/demo_tools ./examples/demo_tools
+COPY examples/mock_idp ./examples/mock_idp
 COPY --from=console /console/dist ./console/dist
 RUN uv sync --frozen --no-dev \
  && useradd --system --uid 10001 --no-create-home mandatary \

@@ -23,7 +23,7 @@ from sqlalchemy.orm import Session
 
 from mandatary import evidence, schemas
 from mandatary.canonical import digest_of, isoformat, utc_now
-from mandatary.db import AgentRow, PrincipalKeyRow, ToolRow
+from mandatary.db import AgentRow, AttesterRow, PrincipalKeyRow, ToolRow
 from mandatary.keys import import_key
 
 
@@ -63,6 +63,72 @@ def enrol_agent(session: Session, submitted: dict[str, Any], actor: str) -> tupl
     session.add(AgentRow(agent_id=record["agent_id"], config_digest=digest, record=record, created_at=utc_now()))
     session.commit()
     return record, corr_id
+
+
+def update_config(
+    session: Session, agent_id: str, config: dict[str, Any], what: str, actor: str
+) -> tuple[dict[str, Any], str]:
+    """Register a changed configuration. The agent is suspended until approved again (R2).
+
+    The caller revokes the agent's running tasks: their tokens were issued for the old digest.
+    """
+    row = session.get(AgentRow, agent_id)
+    if row is None:
+        raise RegistryError("agent-not-registered", agent_id, status=404)
+    digest = config_digest(config)
+    if digest == row.config_digest:
+        raise RegistryError("config-unchanged", "the configuration is the one already registered", status=409)
+    record = copy.deepcopy(row.record)
+    record["config"] = config
+    record["config_digest"] = digest
+    record["lifecycle_state"] = "suspended"
+    record.pop("approval", None)
+    record.setdefault("lineage", []).append(
+        {"config_digest": digest, "changed": isoformat(utc_now()), "by": actor, "what": what}
+    )
+    try:
+        schemas.validate("agent_record", record)
+    except schemas.SchemaError as exc:
+        raise RegistryError("agent-record-invalid", str(exc)) from exc
+    corr_id = str(uuid.uuid4())
+    evidence.append(session, corr_id, "enrol", agent_id)
+    row.record, row.config_digest = record, digest
+    session.commit()
+    return record, corr_id
+
+
+def approve_agent(session: Session, agent_id: str, approved_by: str) -> tuple[dict[str, Any], str]:
+    """Approve an agent's current configuration (E-23 approval record)."""
+    row = session.get(AgentRow, agent_id)
+    if row is None:
+        raise RegistryError("agent-not-registered", agent_id, status=404)
+    record = copy.deepcopy(row.record)
+    record["lifecycle_state"] = "approved"
+    record["approval"] = {"approved_by": approved_by, "date": utc_now().date().isoformat()}
+    try:
+        schemas.validate("agent_record", record)
+    except schemas.SchemaError as exc:
+        raise RegistryError("agent-record-invalid", str(exc)) from exc
+    corr_id = str(uuid.uuid4())
+    evidence.append(session, corr_id, "enrol", agent_id)
+    row.record = record
+    session.commit()
+    return record, corr_id
+
+
+def register_attester(session: Session, name: str, jwk: dict[str, Any]) -> str:
+    if "d" in jwk:
+        raise RegistryError("attester-key-invalid", "submit the public key only")
+    try:
+        key = import_key(jwk)
+    except ValueError as exc:
+        raise RegistryError("attester-key-invalid", str(exc)) from exc
+    kid = str(key.kid)
+    if session.get(AttesterRow, kid) is not None:
+        raise RegistryError("attester-exists", f"key {kid} is already registered", status=409)
+    session.add(AttesterRow(kid=kid, name=name, jwk=dict(key.as_dict(private=False)), created_at=utc_now()))
+    session.commit()
+    return kid
 
 
 def register_tool(

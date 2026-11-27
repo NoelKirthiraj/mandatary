@@ -55,7 +55,7 @@ from mandatary.approvals import (
 )
 from mandatary.canonical import isoformat
 from mandatary.config import Settings
-from mandatary.db import AgentRow, ApprovalRow, ApproverRow, MandateRow, TaskRow, ToolRow
+from mandatary.db import AgentRow, ApprovalRow, ApproverRow, MandateRow, PrincipalKeyRow, TaskRow, ToolRow
 from mandatary.delegation import child_tasks, effective_counters, revoke_unused
 from mandatary.execution import Subject, action_record, aware, build_invocation, execute
 from mandatary.keys import import_key
@@ -315,15 +315,22 @@ class Signoff:
         else:
             if not signature:
                 raise SignoffError(401, "approver-unauthenticated", "an admin token or a signed kill is required")
-            approver = self._approver_for(session, signature)
+            signer_sub, signer_jwk, is_principal = self._kill_signer(session, signature)
             try:
-                payload = verify_signed_payload(signature, import_key(approver.jwk))
+                payload = verify_signed_payload(signature, import_key(signer_jwk))
                 check_fresh(payload)
             except ApprovalSignatureError as exc:
                 raise SignoffError(401 if exc.rule == "approver-unauthenticated" else 403, exc.rule, str(exc)) from exc
-            if payload != kill_payload(corr_id, reason, approver.sub, payload.get("iat", 0), self.settings.issuer):
+            if payload != kill_payload(corr_id, reason, signer_sub, payload.get("iat", 0), self.settings.issuer):
                 raise SignoffError(403, "approval-payload-mismatch", "the signed kill names a different task or reason")
-            actor, sig = approver.sub, signature
+            if is_principal:
+                owner = session.get(TaskRow, corr_id)
+                owner_mandate = session.get(MandateRow, owner.mandate_id) if owner else None
+                if owner_mandate is None or owner_mandate.mandate["principal"]["sub"] != signer_sub:
+                    raise SignoffError(
+                        403, "principal-not-accountable", "only the task's own principal may kill it this way"
+                    )
+            actor, sig = signer_sub, signature
         task = session.get(TaskRow, corr_id, with_for_update=True)
         if task is None:
             raise SignoffError(404, "correlation-unknown", corr_id)
@@ -390,6 +397,22 @@ class Signoff:
         return killed
 
     # Internals
+
+    def _kill_signer(self, session: Session, signature: str) -> tuple[str, dict[str, Any], bool]:
+        """Who signed a kill: a registered approver, or a registered principal (by mandate key)."""
+        try:
+            kid = signer_kid(signature)
+        except ApprovalSignatureError as exc:
+            raise SignoffError(401, exc.rule, str(exc)) from exc
+        approver = session.get(ApproverRow, kid)
+        if approver is not None:
+            return approver.sub, approver.jwk, False
+        principal = session.get(PrincipalKeyRow, kid)
+        if principal is not None:
+            return principal.sub, principal.jwk, True
+        raise SignoffError(
+            401, "approver-unauthenticated", "the signing key is not a registered approver's or principal's"
+        )
 
     def _approver_for(self, session: Session, signature: str) -> ApproverRow:
         try:

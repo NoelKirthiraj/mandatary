@@ -50,20 +50,24 @@ class TrustedKeys:
 
     approvers: dict[str, tuple[str, dict[str, Any]]] = field(default_factory=dict)
     gateway: dict[str, dict[str, Any]] = field(default_factory=dict)
+    principals: dict[str, tuple[str, dict[str, Any]]] = field(default_factory=dict)
 
     @classmethod
-    def from_documents(cls, approvers: list[dict[str, Any]], jwks: dict[str, Any]) -> TrustedKeys:
-        """Build from ``GET /v1/approvers`` (``approvers``) and ``/.well-known/jwks.json``."""
+    def from_documents(
+        cls, approvers: list[dict[str, Any]], jwks: dict[str, Any], principals: list[dict[str, Any]] | None = None
+    ) -> TrustedKeys:
+        """Build from ``GET /v1/approvers``, ``/.well-known/jwks.json`` and ``GET /v1/principals``."""
         return cls(
             approvers={a["kid"]: (a["sub"], a["jwk"]) for a in approvers},
             gateway={k["kid"]: k for k in jwks.get("keys", [])},
+            principals={p["kid"]: (p["sub"], p["jwk"]) for p in principals or []},
         )
 
     @classmethod
     def from_file(cls, text: str) -> TrustedKeys:
-        """A keys file: ``{"approvers": [...], "jwks": {"keys": [...]}}``."""
+        """A keys file: ``{"approvers": [...], "principals": [...], "jwks": {"keys": [...]}}``."""
         data = json.loads(text)
-        return cls.from_documents(data.get("approvers", []), data.get("jwks", {}))
+        return cls.from_documents(data.get("approvers", []), data.get("jwks", {}), data.get("principals", []))
 
 
 def signed_events(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -83,6 +87,8 @@ def _check(event: dict[str, Any], keys: TrustedKeys) -> str | None:
             return f"signed by {kid}, which is not a gateway key"
     else:
         registered = keys.approvers.get(kid)
+        if registered is None and event.get("type") == "revocation":
+            registered = keys.principals.get(kid)  # a principal may kill their own task
         if registered is None:
             return f"signed by {kid}, which is not a registered approver's key"
         if registered[0] != approver:
