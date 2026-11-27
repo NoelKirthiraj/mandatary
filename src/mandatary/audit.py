@@ -19,7 +19,8 @@ The signatures prove that, given keys from a source the auditor trusts:
 
 - an ``approval`` or ``revocation`` event naming a human approver must carry a JWS made with a
   key registered to that approver;
-- one naming ``system:approval-timeout`` or ``admin`` must carry a JWS made with a gateway key;
+- one naming ``system:approval-timeout``, ``admin`` or ``system:revocation-cascade`` must carry a
+  JWS made with a gateway key;
 - the signed payload must bind the event: its task, its approver, its decision and, for an
   approval, the digest of the exact arguments.
 """
@@ -32,6 +33,7 @@ from typing import Any
 
 from mandatary.approvals import (
     ADMIN_APPROVER,
+    CASCADE_APPROVER,
     TIMEOUT_APPROVER,
     ApprovalSignatureError,
     signer_kid,
@@ -39,7 +41,7 @@ from mandatary.approvals import (
 )
 from mandatary.keys import import_key
 
-GATEWAY_SIGNERS = frozenset({TIMEOUT_APPROVER, ADMIN_APPROVER})
+GATEWAY_SIGNERS = frozenset({TIMEOUT_APPROVER, ADMIN_APPROVER, CASCADE_APPROVER})
 
 
 @dataclass

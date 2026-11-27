@@ -104,6 +104,9 @@ class TaskRow(Base):
     jkt: Mapped[str] = mapped_column(String(128))
     # active, or killed (revoked by a gateway operation; invariant 7)
     state: Mapped[str] = mapped_column(String(16))
+    # Delegation: 0 for a task under a principal's mandate, parent's depth + 1 for a subagent's.
+    depth: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    parent_corr_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
     # Limit counters: what the task has been allowed to do. Spend is held in cents.
     calls: Mapped[int] = mapped_column(Integer, default=0)
     spend_cents: Mapped[int] = mapped_column(BigInteger, default=0, server_default="0")
@@ -111,6 +114,37 @@ class TaskRow(Base):
     tools_used: Mapped[list[str]] = mapped_column(JSONType, default=list, server_default=text("'[]'"))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class DelegationRow(Base):
+    """A child mandate the gateway signed for a parent task, and the limits reserved for it.
+
+    Reservations are taken from the parent's remaining budget when the child mandate is issued,
+    so a delegation tree can never collectively exceed its root mandate (ADR 0005).
+    """
+
+    __tablename__ = "delegations"
+    child_mandate_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    parent_corr_id: Mapped[str] = mapped_column(ForeignKey("tasks.corr_id"), index=True)
+    parent_mandate_id: Mapped[str] = mapped_column(String(36))
+    child_agent_id: Mapped[str] = mapped_column(String(512))
+    mandate: Mapped[dict[str, Any]] = mapped_column(JSONType)
+    mandate_hash: Mapped[str] = mapped_column(String(80))
+    depth: Mapped[int] = mapped_column(Integer)
+    reserved_calls: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    reserved_spend_cents: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    reserved_state_changes: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    revoked: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class DpopProofRow(Base):
+    """DPoP proofs already accepted, by key and jti, kept until they could no longer be fresh."""
+
+    __tablename__ = "dpop_proofs"
+    jkt: Mapped[str] = mapped_column(String(128), primary_key=True)
+    jti: Mapped[str] = mapped_column(String(128), primary_key=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
 
 
 class ApproverRow(Base):

@@ -149,14 +149,52 @@ POLICY_VERSION="$(echo "$DENIED" | jq -r .decision.policy_version)"
 step "13. Every decision cites a stored policy version"
 curl -fsS "${GATEWAY}/v1/policies/${POLICY_VERSION}" "${ADMIN[@]}" | jq -c '{version, name, files: (.files | keys)}'
 
-step "14. The approver kills the task, without the agent's cooperation"
+step "14. The agent delegates the lookup to a subagent: an attenuated, gateway-signed mandate"
+CHILD_ID="spiffe://dev.mandatary/agent/lookup-helper-${RUN_ID}"
+CHILD_JWK="$(cli dev keygen --out "${KEYS}/child-${RUN_ID}.jwk")"
+CHILD_CONFIG="$(echo "$CONFIG" | jq -c '.tool_manifest = ["invoices.lookup"]')"
+CHILD_DIGEST="$(echo "$CHILD_CONFIG" | cli config-digest -)"
+post /v1/agents "$(jq -nc --arg id "$CHILD_ID" --argjson c "$CHILD_CONFIG" '{
+    agent_id:$id, display_name:"Invoice lookup helper (demo)", owner:"ap-team@example.ca",
+    purpose:"Look up invoices for a parent task", risk_tier:"E23:low", lifecycle_state:"approved",
+    config:$c, workload_identity:{type:"dev", id:$id}, approval_policy_ref:"approval/default"}')" 201 "${ADMIN[@]}" \
+  | jq -c '{subagent: .agent.agent_id}'
+CHILD_SVID="$(post /v1/dev/svid "$(jq -nc --arg id "$CHILD_ID" --argjson k "$CHILD_JWK" '{workload_id:$id, jwk:$k}')" \
+  201 "${ADMIN[@]}" | jq -r .svid)"
+# The parent has 13,250 of 15,000 CAD and 3 of 10 calls used, so the child can be given at most
+# 1,750 CAD and 7 calls. It gets the lookup only, 2 calls and no spend.
+CHILD_MANDATE="$(post /v1/delegations "$(jq -nc --arg a "$CHILD_ID" --arg ex "$EXPIRES" '{mandate:{
+    agent_id:$a, outcome:"Look up invoice INV-1004", permitted_tools:["invoices.lookup"],
+    limits:{max_calls:2, max_spend_cad:0}, expires:$ex}}')" 201 \
+  -H "Authorization: DPoP ${TOKEN}" \
+  -H "DPoP: $(cli dev dpop --key "${KEYS}/agent-${RUN_ID}.jwk" --url "${GATEWAY}/v1/delegations" --token "$TOKEN")" \
+  | jq -c .mandate)"
+echo "$CHILD_MANDATE" | jq -c '{mandate_id, parent_mandate_id, permitted_tools, limits, signed_by: .signature.kid}'
+
+step "15. The subagent starts its own task and looks up an invoice"
+CHILD_TASK="$(post /v1/tasks "$(jq -nc --argjson m "$CHILD_MANDATE" --arg d "$CHILD_DIGEST" --arg w "$CHILD_SVID" \
+    '{mandate:$m, config_digest:$d, workload_credential:$w}')" 201 \
+  -H "DPoP: $(cli dev dpop --key "${KEYS}/child-${RUN_ID}.jwk" --url "${GATEWAY}/v1/tasks")")"
+CHILD_TOKEN="$(echo "$CHILD_TASK" | jq -r .task_token)"
+CHILD_CORR="$(echo "$CHILD_TASK" | jq -r .corr_id)"
+child_invoke() {
+  local tool="$1" args="$2" expect="$3"
+  post /v1/invoke "$(jq -nc --arg t "$tool" --argjson a "$args" '{tool:$t, args:$a}')" "$expect" \
+    -H "Authorization: DPoP ${CHILD_TOKEN}" \
+    -H "DPoP: $(cli dev dpop --key "${KEYS}/child-${RUN_ID}.jwk" --url "${GATEWAY}/v1/invoke" --token "$CHILD_TOKEN")"
+}
+child_invoke invoices.lookup '{"invoice_id":"INV-1004"}' 200 | jq -c '{decision: .decision.result, result: .result.data.invoice_id}'
+
+step "16. The approver kills the parent task, without the agent's cooperation"
 cli approver kill "$CORR_ID" --reason "Demo: stop the task" --key "${KEYS}/approver-${RUN_ID}.jwk" \
   --sub approver@example.ca --gateway "${MANDATARY_VERIFY_URL:-http://gateway:8080}" --audience "$GATEWAY" | jq -c .
 
-step "15. The agent's next call fails: its token is revoked"
-invoke invoices.lookup '{"invoice_id":"INV-1004"}' 401 | jq -c '{error}'
+step "17. The agent's next call fails, and so does the subagent's: revocation reaches every descendant"
+invoke invoices.lookup '{"invoice_id":"INV-1005"}' 401 | jq -c '{agent: .error}'
+child_invoke invoices.lookup '{"invoice_id":"INV-1005"}' 401 | jq -c '{subagent: .error}'
 
-step "16. Verify the task's evidence chain independently of the gateway"
+step "18. Verify both evidence chains independently of the gateway, signatures included"
 cli verify "$CORR_ID" --gateway "${MANDATARY_VERIFY_URL:-http://gateway:8080}" --admin-token "$ADMIN_TOKEN" -v
+cli verify "$CHILD_CORR" --gateway "${MANDATARY_VERIFY_URL:-http://gateway:8080}" --admin-token "$ADMIN_TOKEN" -v
 
 printf '\n\033[1mDemo complete.\033[0m corr_id=%s\n' "$CORR_ID"

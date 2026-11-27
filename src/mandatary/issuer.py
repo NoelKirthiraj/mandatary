@@ -34,11 +34,11 @@ from joserfc.jwt import JWTClaimsRegistry
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from mandatary import evidence, schemas
+from mandatary import evidence, replay, schemas
 from mandatary.argument_rules import ArgumentRuleError, validate_rules
 from mandatary.canonical import parse_time, utc_now
 from mandatary.config import Settings
-from mandatary.db import AgentRow, MandateRow, PrincipalKeyRow, TaskRow, ToolRow
+from mandatary.db import AgentRow, DelegationRow, MandateRow, PrincipalKeyRow, TaskRow, ToolRow
 from mandatary.dpop import DPoPError, verify_proof
 from mandatary.identity import IdentityAdapter, IdentityError
 from mandatary.keys import import_key
@@ -145,23 +145,44 @@ def _issue(
     request_url: str,
     approval_policies: Collection[str],
 ) -> IssuedTask:
-    # (a) The mandate is well formed and its signature verifies under a key bound to its principal.
+    # (a) The mandate is well formed and its signature verifies: under a key bound to its principal,
+    # or, for a subagent's mandate, under the gateway's own key, as issued by delegation (ADR 0005).
     try:
         schemas.validate("task_mandate", mandate)
     except schemas.SchemaError as exc:
         raise _Refusal("mandate-schema-invalid", str(exc)) from exc
-    kid = mandate["signature"]["kid"]
-    signer = session.get(PrincipalKeyRow, kid)
-    _check(signer is not None, "mandate-signer-unknown", f"no trusted principal key {kid}")
-    assert signer is not None
     principal = mandate["principal"]
-    _check(
-        signer.sub == principal["sub"] and signer.idp == principal["idp"],
-        "mandate-signer-not-principal",
-        "the signing key belongs to a different principal",
-    )
+    depth, parent_corr_id = 0, None
+    if mandate.get("parent_mandate_id") is None:
+        kid = mandate["signature"]["kid"]
+        signer = session.get(PrincipalKeyRow, kid)
+        _check(signer is not None, "mandate-signer-unknown", f"no trusted principal key {kid}")
+        assert signer is not None
+        _check(
+            signer.sub == principal["sub"] and signer.idp == principal["idp"],
+            "mandate-signer-not-principal",
+            "the signing key belongs to a different principal",
+        )
+        signer_key = import_key(signer.jwk)
+    else:
+        delegation = session.get(DelegationRow, mandate["mandate_id"])
+        _check(
+            delegation is not None and delegation.parent_mandate_id == mandate["parent_mandate_id"],
+            "delegation-not-issued-by-gateway",
+            "a mandate naming a parent must be one the gateway issued by delegation",
+        )
+        assert delegation is not None
+        parent_task = session.get(TaskRow, delegation.parent_corr_id)
+        _check(
+            not delegation.revoked and parent_task is not None and parent_task.state == "active",
+            "mandate-revoked",
+            "this child mandate, or the task that delegated it, has been revoked",
+        )
+        assert parent_task is not None
+        depth, parent_corr_id = delegation.depth, parent_task.corr_id
+        signer_key = signing_key
     try:
-        verify_mandate_signature(mandate, import_key(signer.jwk))
+        verify_mandate_signature(mandate, signer_key)
     except MandateSignatureError as exc:
         raise _Refusal("mandate-signature-invalid", str(exc)) from exc
     try:
@@ -178,11 +199,6 @@ def _issue(
     expires = parse_time(mandate["expires"])
     _check(now < expires, "mandate-expired", "mandate has expired")
     _check(
-        mandate.get("parent_mandate_id") is None,
-        "delegation-not-supported",
-        "subagent mandates arrive with milestone 4",
-    )
-    _check(
         session.get(MandateRow, mandate["mandate_id"]) is None,
         "mandate-replayed",
         "this mandate has already been presented",
@@ -198,6 +214,11 @@ def _issue(
     except DPoPError as exc:
         raise _Refusal(exc.rule, str(exc)) from exc
     _check(jkt == workload.jkt, "workload-key-mismatch", "DPoP key is not the key bound to the workload credential")
+    _check(
+        replay.remember(session, dpop_proof, jkt, now, settings.dpop_max_age_seconds),
+        "dpop-proof-replayed",
+        "this DPoP proof has already been used",
+    )
     agent = session.get(AgentRow, mandate["agent_id"])
     _check(agent is not None, "agent-not-registered", f"no registry record for {mandate['agent_id']}")
     assert agent is not None
@@ -237,15 +258,15 @@ def _issue(
         "mandate_hash": m_hash,
         "config_digest": agent.config_digest,
         "corr_id": corr_id,
-        "depth": 0,
-        "parent_mandate_id": None,
+        "depth": depth,
+        "parent_mandate_id": mandate.get("parent_mandate_id"),
         "cnf": {"jkt": jkt},
         "iat": issued_at,
         "exp": expires_at,
         "jti": jti,
     }
     schemas.validate("task_token", claims)
-    common: dict[str, Any] = {"principal_sub": principal["sub"], "mandate_id": mandate["mandate_id"], "depth": 0}
+    common: dict[str, Any] = {"principal_sub": principal["sub"], "mandate_id": mandate["mandate_id"], "depth": depth}
     evidence.append(session, corr_id, "mandate_issued", record["agent_id"], **common)
     session.add(
         MandateRow(
@@ -266,6 +287,8 @@ def _issue(
             jkt=jkt,
             state="active",
             calls=0,
+            depth=depth,
+            parent_corr_id=parent_corr_id,
             created_at=now,
             expires_at=datetime.fromtimestamp(expires_at, UTC),
         )

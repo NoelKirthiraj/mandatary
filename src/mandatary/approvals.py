@@ -44,6 +44,7 @@ DECISION_MAX_AGE = 300
 CLOCK_SKEW = 30
 TIMEOUT_APPROVER = "system:approval-timeout"
 ADMIN_APPROVER = "admin"
+CASCADE_APPROVER = "system:revocation-cascade"
 
 
 class ApprovalSignatureError(Exception):
@@ -67,8 +68,21 @@ def approval_payload(entry: dict[str, Any], decision: str, approver: str, iat: i
     }
 
 
-def kill_payload(corr_id: str, reason: str, approver: str, iat: int, audience: str) -> dict[str, Any]:
-    return {"action": "kill", "corr_id": corr_id, "reason": reason, "approver": approver, "iat": iat, "aud": audience}
+def kill_payload(
+    corr_id: str, reason: str, approver: str, iat: int, audience: str, caused_by: str | None = None
+) -> dict[str, Any]:
+    """A signed kill. ``caused_by`` names the ancestor task whose kill cascaded to this one."""
+    payload = {
+        "action": "kill",
+        "corr_id": corr_id,
+        "reason": reason,
+        "approver": approver,
+        "iat": iat,
+        "aud": audience,
+    }
+    if caused_by is not None:
+        payload["caused_by"] = caused_by
+    return payload
 
 
 def sign_approval(payload: dict[str, Any], key: ECKey) -> str:

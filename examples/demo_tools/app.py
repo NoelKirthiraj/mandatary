@@ -28,7 +28,7 @@ import httpx2 as httpx
 from fastapi import FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field
 
-from mandatary.toolkit import ToolTokenRejected, verify_tool_token
+from mandatary.toolkit import ToolTokenRejected, ToolTokenVerifier
 
 AUDIENCE_BASE = "https://tools.mandatary.dev"
 TOOLS: dict[str, tuple[str, str]] = {
@@ -74,6 +74,10 @@ def create_app(gateway_issuer: str | None = None, jwks_loader: Callable[[], dict
         return result
 
     load_jwks = jwks_loader or fetch_jwks
+    verifiers = {
+        tool_id: ToolTokenVerifier(issuer=issuer, audience=audience, jwks_loader=load_jwks)
+        for tool_id, (audience, _) in TOOLS.items()
+    }
     app = FastAPI(title="Mandatary demo tools")
     # The last requests each tool accepted, kept so tests can inspect what a tool received.
     received: deque[dict[str, Any]] = deque(maxlen=100)
@@ -88,9 +92,7 @@ def create_app(gateway_issuer: str | None = None, jwks_loader: Callable[[], dict
         if scheme != "Bearer" or not token:
             raise HTTPException(401, "tool token required")
         try:
-            claims = verify_tool_token(
-                token, load_jwks(), issuer=issuer, audience=audience, action=call.action, args=call.args
-            )
+            claims = verifiers[tool_id].verify(token, action=call.action, args=call.args)
         except ToolTokenRejected as exc:
             raise HTTPException(401, f"tool token rejected: {exc}") from exc
         received.append({"tool": tool_id, "authorization": authorization, "claims": claims})

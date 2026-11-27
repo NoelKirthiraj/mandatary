@@ -43,6 +43,7 @@ from sqlalchemy.orm import Session
 from mandatary import evidence
 from mandatary.approvals import (
     ADMIN_APPROVER,
+    CASCADE_APPROVER,
     TIMEOUT_APPROVER,
     ApprovalSignatureError,
     approval_payload,
@@ -55,7 +56,8 @@ from mandatary.approvals import (
 from mandatary.canonical import isoformat
 from mandatary.config import Settings
 from mandatary.db import AgentRow, ApprovalRow, ApproverRow, MandateRow, TaskRow, ToolRow
-from mandatary.execution import Subject, action_record, aware, build_invocation, counters_of, execute
+from mandatary.delegation import child_tasks, effective_counters, revoke_unused
+from mandatary.execution import Subject, action_record, aware, build_invocation, execute
 from mandatary.keys import import_key
 from mandatary.policy import Decision, Invocation, Policy, decide, effective_tier, parse_amount
 
@@ -260,7 +262,7 @@ class Signoff:
         agent = session.get(AgentRow, row.agent_id)
         tool = session.get(ToolRow, row.tool)
         assert mandate is not None and agent is not None
-        subject = Subject(row.corr_id, row.agent_id, row.principal_sub, row.mandate_id, 0)
+        subject = Subject(row.corr_id, row.agent_id, row.principal_sub, row.mandate_id, task.depth)
         invocation = build_invocation(row.tool, tool, row.args)
         refusal: dict[str, Any] | None = None
         if task.state != "active":
@@ -268,7 +270,8 @@ class Signoff:
         elif tool is None:
             refusal = _check_refusal("tool-not-registered")
         else:
-            recheck = decide(mandate.mandate, agent.record, invocation, counters_of(task), {}, self.policy)
+            counters = effective_counters(session, task)
+            recheck = decide(mandate.mandate, agent.record, invocation, counters, {}, self.policy)
             if recheck.result == "deny":
                 refusal = recheck.as_evidence()  # approval never overrides a deny
         if refusal is not None or tool is None:
@@ -328,7 +331,7 @@ class Signoff:
             raise SignoffError(409, "task-not-active", f"task is {task.state}")
         mandate = session.get(MandateRow, task.mandate_id)
         assert mandate is not None
-        subject = Subject(corr_id, task.agent_id, mandate.mandate["principal"]["sub"], task.mandate_id, 0)
+        subject = Subject(corr_id, task.agent_id, mandate.mandate["principal"]["sub"], task.mandate_id, task.depth)
         killed = {"approver": actor, "result": "killed", "ts": isoformat(self.clock()), "sig": sig}
         # Evidence first, then the revocation takes effect (invariants 3 and 7).
         evidence.append(session, corr_id, "revocation", task.agent_id, **subject.common(), approval=killed)
@@ -338,8 +341,53 @@ class Signoff:
         ).all()
         for row in pending:
             self._resolve(session, row, "killed", actor, sig)
+        descendants = self._cascade(session, corr_id)
         session.commit()
-        return {"corr_id": corr_id, "state": task.state, "killed_by": actor, "approvals_killed": len(pending)}
+        return {
+            "corr_id": corr_id,
+            "state": task.state,
+            "killed_by": actor,
+            "approvals_killed": len(pending),
+            "descendants_killed": descendants,
+        }
+
+    def _cascade(self, session: Session, corr_id: str) -> int:
+        """Revoke every descendant of a killed task (invariant 5): unused child mandates, and the
+        running tasks of children and their children. Each descendant's chain records a revocation
+        signed by the gateway, naming the ancestor whose kill caused it. Locks go parent, then child."""
+        revoke_unused(session, corr_id)
+        killed = 0
+        for child in child_tasks(session, corr_id):
+            if child.state == "active":
+                mandate = session.get(MandateRow, child.mandate_id)
+                assert mandate is not None
+                subject = Subject(
+                    child.corr_id, child.agent_id, mandate.mandate["principal"]["sub"], child.mandate_id, child.depth
+                )
+                payload = kill_payload(
+                    child.corr_id,
+                    f"ancestor task {corr_id} was killed",
+                    CASCADE_APPROVER,
+                    int(time.time()),
+                    self.settings.issuer,
+                    caused_by=corr_id,
+                )
+                sig = sign_approval(payload, self.signing_key)
+                block = {"approver": CASCADE_APPROVER, "result": "killed", "ts": isoformat(self.clock()), "sig": sig}
+                evidence.append(
+                    session, child.corr_id, "revocation", child.agent_id, **subject.common(), approval=block
+                )
+                child.state = "killed"
+                pending = session.scalars(
+                    select(ApprovalRow)
+                    .where(ApprovalRow.corr_id == child.corr_id, ApprovalRow.status == "pending")
+                    .with_for_update()
+                ).all()
+                for row in pending:
+                    self._resolve(session, row, "killed", CASCADE_APPROVER, sig)
+                killed += 1
+            killed += self._cascade(session, child.corr_id)
+        return killed
 
     # Internals
 
@@ -352,6 +400,10 @@ class Signoff:
         if approver is None:
             raise SignoffError(401, "approver-unauthenticated", "the signing key is not a registered approver's")
         return approver
+
+    def _depth(self, session: Session, row: ApprovalRow) -> int:
+        task = session.get(TaskRow, row.corr_id)
+        return task.depth if task is not None else 0
 
     def _entry_for_signing(self, row: ApprovalRow) -> dict[str, Any]:
         return {
@@ -372,7 +424,7 @@ class Signoff:
             row.agent_id,
             principal_sub=row.principal_sub,
             mandate_id=row.mandate_id,
-            depth=0,
+            depth=self._depth(session, row),
             action=action_record(row.tool, row.args),
             approval=block,
         )
@@ -388,7 +440,7 @@ class Signoff:
             row.agent_id,
             principal_sub=row.principal_sub,
             mandate_id=row.mandate_id,
-            depth=0,
+            depth=self._depth(session, row),
             action=action_record(row.tool, row.args),
             decision=_check_refusal(rule),
         )

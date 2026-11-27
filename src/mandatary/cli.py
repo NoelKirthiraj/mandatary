@@ -98,6 +98,8 @@ def cmd_verify(args: argparse.Namespace) -> int:
                 suffix += f" {approval['result']} by {approval['approver']}"
             if result := event.get("result"):
                 suffix += f" {result['status']}"
+            if event.get("depth") and (event.get("type") == "mandate_issued" or event.get("seq") == 0):
+                suffix += f" mandate {event.get('mandate_id')} depth {event['depth']}"
             tool = event.get("action", {}).get("tool")
             print(f"  {event.get('seq'):>3} {event.get('type'):<16}{(' ' + tool) if tool else ''}{suffix}")
     if report.ok:
@@ -106,7 +108,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
         elif args.skip_signatures:
             signatures = f"{len(signed)} signatures NOT checked (--skip-signatures)"
         else:
-            signatures = f"{len(signed)} signatures verified against trusted keys"
+            signatures = f"{len(signed)} signature{'s' if len(signed) != 1 else ''} verified against trusted keys"
         print(f"OK chain verifies: {report.count} events in correlation {report.corr_id}; {signatures}")
         return 0
     print(f"FAIL evidence does not verify for correlation {report.corr_id}:")

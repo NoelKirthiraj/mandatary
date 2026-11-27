@@ -53,6 +53,12 @@ def create_proof(key: ECKey, method: str, url: str, access_token: str | None = N
     return jwt.encode(header, claims, key)
 
 
+def proof_jti(proof: str) -> str:
+    """The ``jti`` of a proof that :func:`verify_proof` has already accepted."""
+    claims = jwt.decode(proof, import_key(jws.extract_compact(proof.encode("ascii")).protected["jwk"])).claims
+    return str(claims["jti"])
+
+
 def verify_proof(proof: str, method: str, url: str, max_age: int, access_token: str | None = None) -> str:
     """Verify a DPoP proof and return the thumbprint of its key."""
     try:

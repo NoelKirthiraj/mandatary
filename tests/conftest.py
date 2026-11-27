@@ -129,6 +129,21 @@ class World:
         """Run the approval timeout sweep once at the fake clock's time."""
         return int(self.gateway.app.state.gateway.sweep_expired_approvals())  # type: ignore[attr-defined]
 
+    def new_agent(self, manifest: list[str] | None = None, name: str = "agent") -> AgentClient:
+        """Enrol a fresh agent (unique id) and return its client, with no task started."""
+        agent_id = f"spiffe://dev.mandatary/agent/{name}-{uuid.uuid4().hex[:8]}"
+        config = agent_config(manifest or ["invoices.lookup", "payments.initiate"])
+        self.enrol(agent_id=agent_id, config=config, workload_identity={"type": "dev", "id": agent_id})
+        return self.agent(agent_id=agent_id, config=config)
+
+    def task(self, manifest: list[str] | None = None, name: str = "agent", **mandate: Any) -> AgentClient:
+        """Enrol a fresh agent and start a task for it under a principal-signed mandate."""
+        agent = self.new_agent(manifest, name)
+        assert agent.agent_id is not None
+        tools = manifest or ["invoices.lookup", "payments.initiate"]
+        agent.start_task(self.sign(unsigned_mandate(agent_id=agent.agent_id, **{"permitted_tools": tools, **mandate})))
+        return agent
+
     def enrol(self, **overrides: Any) -> dict[str, Any]:
         return dict(self.admin.enrol_agent(agent_record(**overrides))["agent"])
 
@@ -151,6 +166,7 @@ class World:
             workload_credential=svid,
             config_digest=config_digest(config or agent_config()),
             http=self.gateway,
+            agent_id=agent_id,
         )
 
 

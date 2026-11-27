@@ -24,6 +24,8 @@ dependencies = [
 [project.optional-dependencies]
 examples = [
     "claude-agent-sdk>=0.2.189",
+    "google-adk>=2.15.1",
+    "openai-agents>=0.26.0",
 ]
 
 [build-system]
@@ -49,6 +51,8 @@ packages = ["src/mandatary"]
 strict = true
 python_version = "3.12"
 files = ["src", "tests", "examples", "alembic"]
+# Each runtime example is a script named agent.py; check them one at a time: scripts/typecheck.sh
+exclude = ["^examples/[^/]+/agent\\.py$"]
 explicit_package_bases = true
 mypy_path = "src"
 

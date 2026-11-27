@@ -55,6 +55,7 @@ class AgentClient:
     http: httpx.Client = field(default_factory=lambda: httpx.Client(timeout=30.0))
     task_token: str | None = None
     corr_id: str | None = None
+    agent_id: str | None = None
 
     def _url(self, path: str) -> str:
         return self.base_url.rstrip("/") + path
@@ -95,6 +96,12 @@ class AgentClient:
         if rationale is not None:
             body["rationale"] = rationale
         response = self.http.post(url, json=body, headers=self._auth("POST", url))
+        return response.status_code, dict(_json(response))
+
+    def delegate(self, child: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """Ask for an attenuated mandate for a subagent. 201 carries the gateway-signed mandate."""
+        url = self._url("/v1/delegations")
+        response = self.http.post(url, json={"mandate": child}, headers=self._auth("POST", url))
         return response.status_code, dict(_json(response))
 
     def approval_status(self, approval_id: str) -> tuple[int, dict[str, Any]]:

@@ -8,14 +8,14 @@ The specification is the working paper in [`docs/whitepaper.md`](docs/whitepaper
 
 ## Status
 
-Milestones 1 (walking skeleton), 2 (policy and limits) and 3 (human sign-off) are done. Nothing here is production-ready: the gateway runs only with the dev identity adapter, which generates its own keys. See [`PLAN.md`](PLAN.md) for the milestones, their acceptance criteria and current status.
+Milestones 1 to 4 are done: the walking skeleton, policy and limits, human sign-off, and exchange and delegation. Nothing here is production-ready: the gateway runs only with the dev identity adapter, which generates its own keys. See [`PLAN.md`](PLAN.md) for the milestones, their acceptance criteria and current status.
 
 | Milestone | What it delivers | Status |
 | --- | --- | --- |
 | 1 Walking skeleton | Registry, signed mandate, task token, policy decision, evidence log, one tool, `scripts/demo.sh`, `mandatary verify` | done |
 | 2 Policy and limits | Cedar schema and policy packs, cumulative limits, argument rules, impact tiers, escalate | done |
 | 3 Human sign-off | Approval queue routed by tier, approver console, timeouts with fallback, kill switch, signed approval events | done |
-| 4 Exchange and delegation | RFC 8693 per-tool tokens, attenuating delegation to subagents | planned |
+| 4 Exchange and delegation | Per-tool exchanged tokens checked by tools, DPoP replay cache, attenuating delegation to subagents, revocation of every descendant, OpenAI Agents SDK and Google ADK examples | done |
 | 5 Identity federation | SPIFFE, Entra and Okta workload identity | planned |
 | 6 Evidence and exports | Hash-chained log, E-23 inventory export, replay | planned |
 | 7 Threat scenarios and conformance | OWASP ASI01 to ASI10 suite, conformance report | planned |
@@ -30,23 +30,21 @@ docker compose up -d --wait     # Postgres 16, the gateway on :8080, two demo to
 scripts/demo.sh                 # enrol, mandate, token, call, verify
 ```
 
-The demo enrols an agent and an approver. A principal signs a mandate permitting both demo tools up to 15,000 CAD, and the agent obtains a task token. Under the `bank-ap-reconciler` policy pack the agent's calls are denied by a pack rule, allowed, suspended until the approver signs, and denied by the spend limit. Finally the approver kills the task and the agent's next call fails. The chain it verifies at the end shows each step:
+The demo enrols an agent and an approver. A principal signs a mandate permitting both demo tools up to 15,000 CAD, and the agent obtains a task token. Under the `bank-ap-reconciler` policy pack, the agent's calls are:
+- denied by a pack rule (a payment before the invoice lookup);
+- allowed (the lookup, then a 1,250 CAD payment);
+- suspended until the approver signs (a 12,000 CAD payment), then executed;
+- denied by the spend limit (a 14,000 CAD payment).
+
+The agent then delegates the lookup to a subagent, with an attenuated mandate the gateway signs. The approver kills the parent task, and the next call from both the agent and the subagent fails. Both chains are verified at the end, signatures included:
 
 ```
-== 16. Verify the task's evidence chain independently of the gateway
+== 18. Verify both evidence chains independently of the gateway, signatures included
     0 mandate_issued
     1 token_issued
     2 tool_call        payments.initiate
     3 decision         payments.initiate deny AP-DENY-PAYMENT-BEFORE-LOOKUP
-    4 tool_call        invoices.lookup
-    5 decision         invoices.lookup allow CORE-ALLOW-MANDATED-TOOL
-    6 token_exchanged  invoices.lookup
-    7 tool_result      invoices.lookup ok
-    8 tool_call        payments.initiate
-    9 decision         payments.initiate allow CORE-ALLOW-MANDATED-TOOL
-   10 token_exchanged  payments.initiate
-   11 tool_result      payments.initiate ok
-   12 tool_call        payments.initiate
+    ...
    13 decision         payments.initiate escalate AP-ESCALATE-PAYMENT-OVER-10K
    14 escalation       payments.initiate escalate AP-ESCALATE-PAYMENT-OVER-10K
    15 approval         payments.initiate approved by approver@example.ca
@@ -54,16 +52,27 @@ The demo enrols an agent and an approver. A principal signs a mandate permitting
    17 tool_result      payments.initiate ok
    18 tool_call        payments.initiate
    19 decision         payments.initiate deny CORE-DENY-SPEND-LIMIT
-   20 revocation       killed by approver@example.ca
-   21 decision         deny task-not-active
-OK chain verifies: 22 events in correlation 28389216-8531-4e8e-885b-93bd795e282c; 2 signatures verified against trusted keys
+   20 mandate_issued   mandate ecf4e008-8781-4738-ba11-85957369b625 depth 1
+   21 revocation       killed by approver@example.ca
+   22 decision         deny task-not-active
+OK chain verifies: 23 events in correlation 77b1b58f-...; 2 signatures verified against trusted keys
+    0 mandate_issued   mandate ecf4e008-8781-4738-ba11-85957369b625 depth 1
+    ...
+    6 revocation       killed by system:revocation-cascade
+    7 decision         deny task-not-active
+OK chain verifies: 8 events in correlation d20f419b-...; 1 signature verified against trusted keys
 ```
 
 The approver console is at <http://localhost:8080/console/>. Sign in with an approver's identifier and private JWK: the demo leaves one in the `cli` container's `/demo` volume, or register your own with `POST /v1/approvers`.
 
 Upgrading a stack started before milestone 2? Tools registered then lack their policy attributes. Run `docker compose down -v` once to start clean. Migrations apply automatically when the gateway starts.
 
-For a real agent, see [`examples/claude-agent-sdk`](examples/claude-agent-sdk): a Claude Agent SDK agent whose only tools are calls through the gateway.
+For real agents, see the three runtime examples. Each one's only tools are calls through the gateway, and all three run the same scenario: a lookup allowed and a payment denied, a delegation to a subagent, then a kill.
+- [`examples/claude-agent-sdk`](examples/claude-agent-sdk)
+- [`examples/openai-agents`](examples/openai-agents)
+- [`examples/google-adk`](examples/google-adk)
+
+Each runs with a live model when that provider's key is set, and in scripted mode without one. In scripted mode their outcomes are identical, and CI checks that.
 
 ## The curl sequence
 
@@ -137,7 +146,18 @@ mandatary approver decide <approval_id> approved --key approver.jwk --sub approv
 mandatary approver kill <corr_id> --reason "suspected compromise" --key approver.jwk --sub approver@example.ca
 ```
 
-**9. Verify the evidence.** `mandatary verify` fetches the task's events and checks every schema, sequence number, link and hash itself. It also checks every approval and revocation signature against trusted keys: the approver's registered key (`GET /v1/approvers`), or the gateway's published key for timeouts and admin kills. Each signature must bind its event's task, approver, decision and argument digest. This catches a forged or relabelled approval even if the whole chain has been rewritten. `--file` verifies an exported JSON file offline, with `--keys` naming a file of trusted keys (`{"approvers": [...], "jwks": {...}}`). Verification fails if signed events are present and no keys are given, unless you pass `--skip-signatures`.
+**9. Delegate to a subagent.** The agent asks for an attenuated mandate for a subagent with its own task token. The gateway refuses anything wider than the parent's mandate, reserves the child's limits from the parent's remaining budget, and signs the child mandate itself. The subagent presents it at `POST /v1/tasks` like any mandate. See [Delegation](#delegation).
+
+```sh
+curl -X POST localhost:8080/v1/delegations -H 'Content-Type: application/json' \
+  -H "Authorization: DPoP $TOKEN" \
+  -H "DPoP: $(mandatary dev dpop --key agent.jwk --url http://localhost:8080/v1/delegations --token $TOKEN)" \
+  -d '{"mandate":{"agent_id":"spiffe://dev.mandatary/agent/lookup-helper","outcome":"Look up INV-1004",
+       "permitted_tools":["invoices.lookup"],"limits":{"max_calls":2,"max_spend_cad":0},"expires":"..."}}'
+# -> {"mandate":{...,"parent_mandate_id":"...","signature":{"kid":"<gateway key>",...}},"reserved":{...}}
+```
+
+**10. Verify the evidence.** `mandatary verify` fetches the task's events and checks every schema, sequence number, link and hash itself. It also checks every approval and revocation signature against trusted keys: the approver's registered key (`GET /v1/approvers`), or the gateway's published key for timeouts and admin kills. Each signature must bind its event's task, approver, decision and argument digest. This catches a forged or relabelled approval even if the whole chain has been rewritten. `--file` verifies an exported JSON file offline, with `--keys` naming a file of trusted keys (`{"approvers": [...], "jwks": {...}}`). Verification fails if signed events are present and no keys are given, unless you pass `--skip-signatures`.
 
 ```sh
 mandatary verify <corr_id> --gateway http://localhost:8080 --admin-token $ADMIN -v
@@ -166,16 +186,32 @@ An escalated call is suspended, not refused ([ADR 0002](docs/adr/0002-human-sign
 - **Tool outcomes.** Each `tool_result` event records the tool's status and a digest of its response, never the response itself ([ADR 0003](docs/adr/0003-record-tool-outcomes-as-digests.md)).
 - **Evidence.** Every outcome is an `approval` event whose `sig` verifies under the approver's registered key or, for timeouts and admin kills, the gateway's published key. A kill also writes a `revocation` event before it takes effect.
 
+## Delegation
+
+A subagent gets its authority only from its parent, and never more than its parent has (invariant 5, [ADR 0005](docs/adr/0005-delegation-and-exchange.md)).
+
+- **Attenuation.** A child mandate may name only tools its parent has. It cannot outlive the parent, lower the impact tier, change the approval policy, or loosen an argument rule; omitted argument rules are inherited. It must carry every limit the parent has, within what the parent has left. Each violation is refused with a named rule, recorded in the parent's chain with `policy_version` `delegation-checks@m4`. Depth is capped by `MANDATARY_MAX_DELEGATION_DEPTH`, default 3.
+- **Reservation.** A child's limits are reserved from the parent's budget when the child mandate is issued, and the parent's own decisions count them as used. A delegation tree cannot collectively overspend its root mandate.
+- **Issuance.** The gateway signs the child mandate with its own key. The subagent presents it at `POST /v1/tasks` and must still match its own registry record (invariant 1). A mandate that names a parent is accepted only if the gateway issued it, it hasn't been revoked, and the parent task is still active. The child's task token carries `depth` and `parent_mandate_id`.
+- **Revocation.** Killing a task revokes every child mandate it issued and kills every running descendant. Each descendant's chain records a revocation signed by the gateway (`system:revocation-cascade`) naming the ancestor that caused it.
+- **Evidence.** The parent's chain records each child mandate (`mandate_issued` with the child's mandate id and depth). The child's chain begins with the same mandate id.
+
+## Tokens
+
+- **Task tokens** are DPoP-bound (RFC 9449) to the agent's key. Every proof is checked for method, URL, freshness and the token hash, and a proof presented twice is refused (`dpop-proof-replayed`).
+- **Tool tokens** come from an exchange inside the gateway with RFC 8693 semantics. The task token is the subject and the gateway the acting party. The token names one tool audience and one action, is bound to the argument digest, and lives 30 seconds. There is no public exchange endpoint, because every tool call goes through the policy decision point.
+- **Tool-side checks.** A tool checks each token with `mandatary.toolkit.ToolTokenVerifier`. It checks the signature against the gateway's JWKS, fetching it again once when a new key appears. It also checks audience, scope, the 60-second lifetime and the arguments, and refuses a replayed token.
+
 ## Refusals
 
-When the gateway refuses a request before the policy decision point runs, it records a `decision` event with `policy_version` `issuer-checks@m1` and the failed check in `rules_fired` ([ADR 0001](docs/adr/0001-record-gateway-refusals-as-decision-events.md)). Token issuance checks run in this order: `mandate-schema-invalid`, `mandate-signer-unknown`, `mandate-signer-not-principal`, `mandate-signature-invalid`, `argument-rule-invalid`, `approval-policy-unknown`, `mandate-not-yet-valid`, `mandate-expired`, `delegation-not-supported`, `mandate-replayed`, `workload-credential-invalid`, `dpop-proof-invalid`, `workload-key-mismatch`, `agent-not-registered`, `agent-not-approved`, `workload-identity-mismatch`, `config-digest-mismatch`, `tool-not-in-manifest`, `tool-not-registered`. Invocation checks: `task-not-active`, `dpop-proof-invalid`, `token-sender-mismatch`, `task-token-invalid`, `agent-config-changed`. Refused approval attempts are recorded with `policy_version` `approval-checks@m3`: `approval-payload-mismatch`, `approval-stale`, `approver-tier-insufficient`, `approver-is-principal`.
+When the gateway refuses a request before the policy decision point runs, it records a `decision` event with `policy_version` `issuer-checks@m1` and the failed check in `rules_fired` ([ADR 0001](docs/adr/0001-record-gateway-refusals-as-decision-events.md)). Token issuance checks run in this order: `mandate-schema-invalid`, `mandate-signer-unknown`, `mandate-signer-not-principal`, `delegation-not-issued-by-gateway`, `mandate-revoked`, `mandate-signature-invalid`, `argument-rule-invalid`, `approval-policy-unknown`, `mandate-not-yet-valid`, `mandate-expired`, `mandate-replayed`, `workload-credential-invalid`, `dpop-proof-invalid`, `workload-key-mismatch`, `dpop-proof-replayed`, `agent-not-registered`, `agent-not-approved`, `workload-identity-mismatch`, `config-digest-mismatch`, `tool-not-in-manifest`, `tool-not-registered`. Invocation checks: `task-not-active`, `dpop-proof-invalid`, `token-sender-mismatch`, `dpop-proof-replayed`, `task-token-invalid`, `agent-config-changed`. Refused approval attempts are recorded with `policy_version` `approval-checks@m3`: `approval-payload-mismatch`, `approval-stale`, `approver-tier-insufficient`, `approver-is-principal`.
 
 ## Development
 
 ```sh
 uv sync --all-extras
 uv run pytest                                              # unit tests, no network
-uv run mypy                                                # strict
+scripts/typecheck.sh                                       # mypy strict, each example separately
 uv run ruff check . && uv run ruff format --check .
 MANDATARY_URL=http://localhost:8080 uv run pytest -m integration   # against docker compose
 uv run playwright install chromium && MANDATARY_URL=http://localhost:8080 uv run pytest -m e2e   # the console, in a browser
@@ -193,7 +229,7 @@ src/mandatary/   the gateway: registry, issuer, policy decision point, evidence 
 policies/        policy packs (the bank-ap-reconciler example) and their test cases
 alembic/         database migrations
 console/         the approver console (React, Vite), served by the gateway at /console
-examples/        demo tools and the Claude Agent SDK example
+examples/        demo tools, the shared scenario and the Claude, OpenAI and Google runtime examples
 scripts/demo.sh  the end-to-end walkthrough
 tests/           unit tests (no network) and integration tests (against docker compose)
 ```

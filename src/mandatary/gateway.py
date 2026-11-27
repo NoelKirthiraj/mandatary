@@ -35,7 +35,7 @@ from sqlalchemy import Engine, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
-from mandatary import __version__, evidence
+from mandatary import __version__, evidence, replay
 from mandatary.approvals import ApprovalSignatureError, signer_kid, verify_assertion
 from mandatary.canonical import utc_now
 from mandatary.config import Settings
@@ -50,8 +50,9 @@ from mandatary.db import (
     make_engine,
     make_sessionmaker,
 )
+from mandatary.delegation import DelegationRefused, delegate, effective_counters
 from mandatary.dpop import DPoPError, verify_proof
-from mandatary.execution import Subject, action_record, build_invocation, counters_of, execute
+from mandatary.execution import Subject, action_record, build_invocation, execute
 from mandatary.identity import IdentityAdapter
 from mandatary.identity.dev import DevIdentityAdapter
 from mandatary.issuer import (
@@ -81,8 +82,12 @@ class GatewayState:
     signoff: Signoff
 
     def sweep_expired_approvals(self) -> int:
-        """Resolve every pending approval past its deadline to its fallback. Returns how many."""
+        """Resolve every pending approval past its deadline to its fallback. Returns how many.
+
+        Also forgets DPoP proofs that could no longer be fresh.
+        """
         with self.sessions() as session:
+            replay.purge(session, utc_now())
             return self.signoff.sweep(session)
 
 
@@ -125,6 +130,11 @@ class InvokeRequest(BaseModel):
     args: dict[str, Any] = Field(default_factory=dict)
     # The agent's stated reason, shown to an approver if the call escalates. Never a credential.
     rationale: str | None = Field(default=None, max_length=4000)
+
+
+class DelegationRequest(BaseModel):
+    # The child mandate the parent asks for. The gateway fills in principal, parent, ids and dates.
+    mandate: dict[str, Any]
 
 
 class ApproverRegistration(BaseModel):
@@ -355,6 +365,8 @@ def create_app(
             raise refuse(401, exc.rule, str(exc)) from exc
         if jkt != claims["cnf"]["jkt"] or jkt != task.jkt:
             raise refuse(401, "token-sender-mismatch", "DPoP key is not the key this task token is bound to")
+        if not replay.remember(session, dpop, jkt, utc_now(), settings.dpop_max_age_seconds):
+            raise refuse(401, "dpop-proof-replayed", "this DPoP proof has already been used")
         return claims, task, refuse
 
     @app.post("/v1/invoke")
@@ -376,7 +388,8 @@ def create_app(
         tool = session.get(ToolRow, body.tool)
         invocation = build_invocation(body.tool, tool, body.args)
         record = action_record(body.tool, body.args)
-        decision = decide(mandate_row.mandate, agent.record, invocation, counters_of(task), {}, state.policy)
+        counters = effective_counters(session, task)  # own use plus what is reserved for subagents
+        decision = decide(mandate_row.mandate, agent.record, invocation, counters, {}, state.policy)
         # Evidence before effect (invariant 3): the call and its decision are recorded before the
         # tool is contacted, the call is suspended, or the agent hears the outcome.
         evidence.append(session, subject.corr_id, "tool_call", subject.agent_id, **subject.common(), action=record)
@@ -418,6 +431,39 @@ def create_app(
             status_code=200 if status == "ok" else 502,
             content={**content, "tool_status": status, "result": payload},
         )
+
+    @app.post("/v1/delegations", status_code=201)
+    def post_delegation(
+        body: DelegationRequest,
+        session: DB,
+        authorization: Annotated[str | None, Header()] = None,
+        dpop: Annotated[str | None, Header()] = None,
+    ) -> dict[str, Any]:
+        """A parent agent asks for an attenuated mandate for a subagent (invariant 5, ADR 0005)."""
+        claims, task, refuse = authenticate_agent(session, authorization, dpop, "POST", "/v1/delegations", active=True)
+        mandate_row = session.get(MandateRow, claims["mandate_id"])
+        if mandate_row is None or mandate_row.mandate_hash != claims["mandate_hash"]:
+            raise refuse(401, "task-token-invalid", "token does not match an accepted mandate")
+        try:
+            child, reserved = delegate(
+                session,
+                settings=settings,
+                signing_key=state.signing_key,
+                approval_policies=set(state.policy.approval_policies),
+                parent_task=task,
+                parent_mandate=mandate_row.mandate,
+                request=body.mandate,
+            )
+        except DelegationRefused as exc:
+            raise _error(403, exc.rule, str(exc), task.corr_id) from exc
+        return {
+            "mandate": child,
+            "reserved": {
+                "calls": reserved.calls,
+                "spend_cad": f"{reserved.spend_cents / 100:.2f}",
+                "state_changes": reserved.state_changes,
+            },
+        }
 
     @app.get("/v1/invoke/{approval_id}")
     def get_invoke(

@@ -42,6 +42,8 @@ class Settings(BaseSettings):
     tool_token_ttl_seconds: int = 30
     dpop_max_age_seconds: int = 60
     tool_timeout_seconds: float = 10.0
+    # Deepest subagent allowed below a principal's mandate (the root task is depth 0).
+    max_delegation_depth: int = 3
     # How often pending approvals past their deadline are resolved to their fallback. 0 disables
     # the background sweep (a deadline is still enforced whenever an approval is read).
     approval_sweep_seconds: float = 5.0

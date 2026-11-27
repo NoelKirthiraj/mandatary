@@ -162,7 +162,7 @@ REFUSALS: list[tuple[str, Scenario]] = [
     ("mandate-expired", _expired),
     ("mandate-not-yet-valid", _not_yet_valid),
     ("mandate-schema-invalid", _schema_invalid),
-    ("delegation-not-supported", _subagent),
+    ("delegation-not-issued-by-gateway", _subagent),
     ("agent-not-registered", _unregistered_agent),
     ("agent-not-approved", _draft_agent),
     ("workload-identity-mismatch", _wrong_workload),
