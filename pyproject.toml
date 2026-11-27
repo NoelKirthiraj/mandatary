@@ -71,6 +71,8 @@ ignore_missing_imports = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# pytest skips directories named build by default; tests/build holds the wheel tests
+norecursedirs = [".*", "*.egg", "_darcs", "CVS", "dist", "node_modules", "venv", "{arch}"]
 pythonpath = ["."]
 markers = [
     "integration: runs against the Docker Compose stack (needs MANDATARY_URL)",
@@ -78,8 +80,9 @@ markers = [
     "scenario: a threat scenario run against a live gateway (evals/threat_scenarios)",
     "conformance(row): a conformance check for a row of whitepaper Table 3 (evals/conformance)",
     "completeness: the evidence-completeness evaluation (evals/harness)",
+    "build: builds and installs the wheel (tests/build)",
 ]
-addopts = "-m 'not integration and not e2e'"
+addopts = "-m 'not integration and not e2e and not build'"
 
 [tool.ruff]
 line-length = 120
