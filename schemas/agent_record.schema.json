@@ -1,0 +1,33 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://mandatary.ca/schemas/agent_record.schema.json",
+  "title": "AgentRecord",
+  "type": "object",
+  "required": ["agent_id", "display_name", "owner", "purpose", "risk_tier", "lifecycle_state", "config_digest", "config", "workload_identity", "approval_policy_ref"],
+  "properties": {
+    "agent_id": {"type": "string", "format": "uri", "description": "SPIFFE ID or other URI; exactly one per agent"},
+    "display_name": {"type": "string"},
+    "owner": {"type": "string", "description": "Accountable owner, usually an email or group"},
+    "purpose": {"type": "string"},
+    "risk_tier": {"type": "string", "description": "Institution scheme, e.g. 'E23:high' or 'DADM:level-3'; may list both separated by ' | '"},
+    "lifecycle_state": {"type": "string", "enum": ["draft", "approved", "suspended", "retired"]},
+    "config_digest": {"type": "string", "pattern": "^sha256:[a-f0-9]{64}$"},
+    "config": {
+      "type": "object",
+      "required": ["system_prompt_digest", "model", "tool_manifest", "routing_policy_version"],
+      "properties": {
+        "system_prompt_digest": {"type": "string", "pattern": "^sha256:[a-f0-9]{64}$"},
+        "model": {"type": "object", "required": ["provider", "id"], "properties": {"provider": {"type": "string"}, "id": {"type": "string"}, "version": {"type": "string"}}},
+        "tool_manifest": {"type": "array", "items": {"type": "string"}, "uniqueItems": true},
+        "retrieval_corpus": {"type": "object", "properties": {"id": {"type": "string"}, "version": {"type": "string"}}},
+        "routing_policy_version": {"type": "string"}
+      }
+    },
+    "workload_identity": {"type": "object", "required": ["type", "id"], "properties": {"type": {"type": "string", "enum": ["dev", "spiffe", "entra-fic", "okta"]}, "id": {"type": "string"}}},
+    "approval_policy_ref": {"type": "string"},
+    "validation": {"type": "object", "properties": {"status": {"type": "string", "enum": ["pending", "validated", "failed"]}, "validated_by": {"type": "string"}, "date": {"type": "string", "format": "date"}, "eval_report_ref": {"type": "string"}}},
+    "approval": {"type": "object", "properties": {"approved_by": {"type": "string"}, "date": {"type": "string", "format": "date"}}},
+    "lineage": {"type": "array", "items": {"type": "object", "required": ["config_digest", "changed", "by"], "properties": {"config_digest": {"type": "string"}, "changed": {"type": "string", "format": "date-time"}, "by": {"type": "string"}, "what": {"type": "string"}}}}
+  },
+  "additionalProperties": false
+}

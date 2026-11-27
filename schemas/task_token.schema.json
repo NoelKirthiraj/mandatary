@@ -1,0 +1,24 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://mandatary.ca/schemas/task_token.schema.json",
+  "title": "TaskTokenClaims",
+  "type": "object",
+  "required": ["iss", "sub", "client_id", "aud", "mandate_id", "mandate_hash", "config_digest", "corr_id", "depth", "cnf", "iat", "exp", "jti"],
+  "properties": {
+    "iss": {"type": "string", "format": "uri"},
+    "sub": {"type": "string", "description": "Principal"},
+    "client_id": {"type": "string", "format": "uri", "description": "Agent ID"},
+    "aud": {"type": "string", "format": "uri", "description": "The gateway"},
+    "mandate_id": {"type": "string", "format": "uuid"},
+    "mandate_hash": {"type": "string", "pattern": "^sha256:[a-f0-9]{64}$"},
+    "config_digest": {"type": "string", "pattern": "^sha256:[a-f0-9]{64}$"},
+    "corr_id": {"type": "string", "format": "uuid"},
+    "depth": {"type": "integer", "minimum": 0},
+    "parent_mandate_id": {"type": ["string", "null"], "format": "uuid"},
+    "cnf": {"type": "object", "required": ["jkt"], "properties": {"jkt": {"type": "string"}}},
+    "iat": {"type": "integer"},
+    "exp": {"type": "integer"},
+    "jti": {"type": "string"}
+  },
+  "additionalProperties": false
+}

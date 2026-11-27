@@ -1,0 +1,23 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://mandatary.ca/schemas/task_mandate.schema.json",
+  "title": "TaskMandate",
+  "type": "object",
+  "required": ["mandate_id", "principal", "agent_id", "outcome", "permitted_tools", "limits", "impact_tier", "approval_policy_ref", "not_before", "expires", "signature"],
+  "properties": {
+    "mandate_id": {"type": "string", "format": "uuid"},
+    "principal": {"type": "object", "required": ["sub", "idp", "auth_level"], "properties": {"sub": {"type": "string"}, "idp": {"type": "string"}, "auth_level": {"type": "string", "enum": ["password", "mfa", "phishing-resistant", "system"]}}},
+    "agent_id": {"type": "string", "format": "uri"},
+    "parent_mandate_id": {"type": ["string", "null"], "format": "uuid"},
+    "outcome": {"type": "string", "minLength": 1},
+    "permitted_tools": {"type": "array", "items": {"type": "string"}, "minItems": 1, "uniqueItems": true},
+    "argument_rules": {"type": "object", "additionalProperties": {"type": "object"}},
+    "limits": {"type": "object", "properties": {"max_calls": {"type": "integer", "minimum": 0}, "max_spend_cad": {"type": "number", "minimum": 0}, "max_state_changes": {"type": "integer", "minimum": 0}}},
+    "impact_tier": {"type": "integer", "minimum": 1, "maximum": 4},
+    "approval_policy_ref": {"type": "string"},
+    "not_before": {"type": "string", "format": "date-time"},
+    "expires": {"type": "string", "format": "date-time"},
+    "signature": {"type": "object", "required": ["alg", "kid", "sig"], "properties": {"alg": {"type": "string", "enum": ["ES256", "EdDSA"]}, "kid": {"type": "string"}, "sig": {"type": "string"}}}
+  },
+  "additionalProperties": false
+}

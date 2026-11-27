@@ -1,0 +1,22 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://mandatary.ca/schemas/tool_token.schema.json",
+  "title": "ToolTokenClaims",
+  "type": "object",
+  "required": ["iss", "sub", "client_id", "aud", "scope", "act", "mandate_id", "corr_id", "iat", "exp", "jti"],
+  "properties": {
+    "iss": {"type": "string", "format": "uri"},
+    "sub": {"type": "string"},
+    "client_id": {"type": "string", "format": "uri"},
+    "aud": {"type": "string", "description": "Exactly one tool audience"},
+    "scope": {"type": "string", "description": "Exactly one action"},
+    "act": {"type": "object", "required": ["sub"], "properties": {"sub": {"type": "string", "description": "The gateway"}}},
+    "mandate_id": {"type": "string", "format": "uuid"},
+    "corr_id": {"type": "string", "format": "uuid"},
+    "args_digest": {"type": "string", "pattern": "^sha256:[a-f0-9]{64}$"},
+    "iat": {"type": "integer"},
+    "exp": {"type": "integer", "description": "iat plus at most 60 seconds"},
+    "jti": {"type": "string"}
+  },
+  "additionalProperties": false
+}
