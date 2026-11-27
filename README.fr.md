@@ -248,10 +248,11 @@ Un sous-agent tient son autorité uniquement de son parent, et jamais plus que c
 L'implémentation produit ses propres preuves de conformité (section 9 du livre blanc; [`evals/`](evals), [ADR 0008](docs/adr/0008-model-calls-risk-indicators-and-evaluation.md)). Tout s'exécute contre une passerelle en fonctionnement, dans l'intégration continue à chaque poussée, et les rapports sont joints à chaque publication.
 
 - **Scénarios de menace.** Un par menace agentique OWASP, ASI01 à ASI10, plus l'usurpation d'identité d'agent. Chacun tente l'attaque et vérifie qu'elle a été bloquée ou retenue pour un humain, que la règle attendue a été consignée et que les preuves se vérifient.
-- **Conformité.** Au moins une vérification exécutable par ligne du tableau de conformité du livre blanc. `python -m evals.conformance.report` produit le rapport de conformité, qui met chaque ligne en correspondance avec E-23, le Cadre de gestion des risques liés à la sécurité de l'IA du GC, la Directive sur la prise de décisions automatisée, les principes du NIST et l'OWASP.
+- **Conformité.** Au moins une vérification exécutable par ligne du tableau de conformité du livre blanc. `python -m evals.conformance.report` produit le rapport de conformité, qui met chaque ligne en correspondance avec E-23, le Cadre de gestion des risques liés à la sécurité de l'IA du GC, la Directive sur la prise de décisions automatisée, les principes du NIST et l'OWASP, avec les identificateurs de contrôle de l'ITSP.10.033 que l'annexe B du cadre donne pour chaque ligne ([`docs/compliance-map.md`](docs/compliance-map.md), [ADR 0010](docs/adr/0010-itsp-10-033-identifiers-from-the-framework-appendix.md)).
 - **Exhaustivité des preuves.** Une tâche Inspect exécute chaque exemple d'environnement d'exécution et évalue si les preuves à elles seules permettent de reconstituer ce qu'a fait l'environnement d'exécution : appels d'outils, décisions, escalades, condensés des entrées et sorties du modèle, intégrité et sceaux.
 - **Appels de modèle.** Un environnement d'exécution signale chaque invocation de modèle par condensé (`POST /v1/model-calls`). Un appel à un modèle autre que celui approuvé pour l'agent est refusé.
 - **Indicateurs de risque.** Une rafale de refus, ou un taux d'appels supérieur à la référence propre à l'agent, active le signal `anomaly` et fait escalader les appels de niveau 2 vers un humain. Les seuils sont les paramètres `MANDATARY_RISK_*`.
+- **Exemple du secteur public.** [`examples/public-sector-intake`](examples/public-sector-intake) est un assistant de réception des demandes de prestations, au niveau d'incidence II de la Directive sur la prise de décisions automatisée, devant sa propre passerelle (`docker compose --profile intake up`). Les approbations passent sur la seule foi de la politique, comme le niveau II le permet; chaque refus exige une explication et la décision signée d'un agent de programme ([ADR 0009](docs/adr/0009-directive-level-ii-and-the-public-sector-intake-example.md)). Son README énumère chaque exigence de l'annexe C et indique si la passerelle ou le ministère y satisfait.
 
 ## Refus
 
@@ -265,6 +266,7 @@ uv run pytest                                              # unit tests, no netw
 scripts/typecheck.sh                                       # mypy strict, each example separately
 uv run ruff check . && uv run ruff format --check .
 MANDATARY_URL=http://localhost:8080 uv run pytest -m integration   # against docker compose
+MANDATARY_INTAKE_URL=http://localhost:8082 uv run pytest -m integration tests/integration/test_public_sector_intake.py   # docker compose --profile intake
 uv run playwright install chromium && MANDATARY_URL=http://localhost:8080 uv run pytest -m e2e   # the console, in a browser
 (cd console && npm ci && npm run typecheck && npm test)              # console signing tests
 ```
@@ -277,10 +279,10 @@ PLAN.md          jalons et critères d'acceptation
 docs/            le livre blanc, les figures et les ADR
 schemas/         JSON Schema des cinq types de fiches (fiche d'agent, mandat de tâche, jeton de tâche, jeton d'outil, événement de preuve)
 src/mandatary/   la passerelle : registre, émetteur, point de décision de politique, registre de preuves, adaptateurs d'identité, CLI
-policies/        ensembles de politiques (l'exemple bank-ap-reconciler) et leurs cas de test
+policies/        ensembles de politiques (les exemples bank-ap-reconciler et public-sector-intake) et leurs cas de test
 alembic/         migrations de la base de données
 console/         la console d'approbation (React, Vite), servie par la passerelle à /console
-examples/        outils de démonstration, mock-idp, le scénario commun et les exemples d'environnement d'exécution Claude, OpenAI et Google
+examples/        outils de démonstration, mock-idp, le scénario commun et les exemples d'environnement d'exécution Claude, OpenAI et Google, et l'exemple de réception du secteur public
 scripts/demo.sh  la démonstration de bout en bout
 tests/           tests unitaires (sans réseau) et tests d'intégration (contre docker compose)
 evals/           scénarios de menace, vérifications et rapport de conformité, banc d'essai d'exhaustivité des preuves

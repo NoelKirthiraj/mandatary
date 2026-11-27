@@ -44,11 +44,12 @@ jobs:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v10.4.0
       - run: uv sync --all-extras --frozen
-      - run: docker compose up -d --build --wait
+      - run: docker compose --profile intake up -d --build --wait
       - run: scripts/demo.sh
       - run: uv run pytest -m integration -q
         env:
           MANDATARY_URL: http://localhost:8080
+          MANDATARY_INTAKE_URL: http://localhost:8082
       - name: console end to end (Playwright)
         run: |
           uv run playwright install --with-deps chromium
@@ -96,6 +97,6 @@ jobs:
           GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
           GOOGLE_ADK_MODEL: ${{ vars.GOOGLE_ADK_MODEL }}
       - if: failure()
-        run: docker compose logs
+        run: docker compose --profile intake logs
       - if: always()
-        run: docker compose down -v
+        run: docker compose --profile intake down -v

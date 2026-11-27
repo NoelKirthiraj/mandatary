@@ -248,10 +248,11 @@ A subagent gets its authority only from its parent, and never more than its pare
 The implementation produces its own evidence of conformance (whitepaper section 9; [`evals/`](evals), [ADR 0008](docs/adr/0008-model-calls-risk-indicators-and-evaluation.md)). Everything runs against a live gateway, in CI on every push, and the reports are attached to each release.
 
 - **Threat scenarios.** One per OWASP agentic threat, ASI01 to ASI10, plus agent impersonation. Each attempts the attack and asserts that it was blocked or held for a human, that the expected rule was recorded, and that the evidence verifies.
-- **Conformance.** At least one executable check per row of the whitepaper's compliance table. `python -m evals.conformance.report` writes the conformance report, mapping each row to E-23, the GC AI Security Risk Management Framework, the Directive on Automated Decision-Making, the NIST tenets and OWASP.
+- **Conformance.** At least one executable check per row of the whitepaper's compliance table. `python -m evals.conformance.report` writes the conformance report, mapping each row to E-23, the GC AI Security Risk Management Framework, the Directive on Automated Decision-Making, the NIST tenets and OWASP, with the ITSP.10.033 control identifiers the framework's Appendix B gives for each row ([`docs/compliance-map.md`](docs/compliance-map.md), [ADR 0010](docs/adr/0010-itsp-10-033-identifiers-from-the-framework-appendix.md)).
 - **Evidence completeness.** An Inspect task runs each runtime example and scores whether the evidence alone reconstructs what the runtime did: tool calls, decisions, escalations, model I/O digests, integrity and seals.
 - **Model calls.** A runtime reports each model invocation by digest (`POST /v1/model-calls`). A call to a model other than the agent's approved one is refused.
 - **Risk indicators.** A burst of denials, or a call rate above the agent's own baseline, sets the `anomaly` signal and escalates tier-2 calls to a human. The thresholds are `MANDATARY_RISK_*` settings.
+- **Public-sector example.** [`examples/public-sector-intake`](examples/public-sector-intake) is a benefit intake assistant at Directive on Automated Decision-Making impact level II, against its own gateway (`docker compose --profile intake up`). Approvals go through on policy alone, as level II permits; every denial needs an explanation and a program officer's signed decision ([ADR 0009](docs/adr/0009-directive-level-ii-and-the-public-sector-intake-example.md)). Its README lists each Appendix C requirement and whether the gateway or the department meets it.
 
 ## Refusals
 
@@ -265,6 +266,7 @@ uv run pytest                                              # unit tests, no netw
 scripts/typecheck.sh                                       # mypy strict, each example separately
 uv run ruff check . && uv run ruff format --check .
 MANDATARY_URL=http://localhost:8080 uv run pytest -m integration   # against docker compose
+MANDATARY_INTAKE_URL=http://localhost:8082 uv run pytest -m integration tests/integration/test_public_sector_intake.py   # docker compose --profile intake
 uv run playwright install chromium && MANDATARY_URL=http://localhost:8080 uv run pytest -m e2e   # the console, in a browser
 (cd console && npm ci && npm run typecheck && npm test)              # console signing tests
 ```
@@ -277,10 +279,10 @@ PLAN.md          milestones and acceptance criteria
 docs/            the whitepaper, figures and ADRs
 schemas/         JSON Schema for the five record types (agent record, task mandate, task token, tool token, evidence event)
 src/mandatary/   the gateway: registry, issuer, policy decision point, evidence log, identity adapters, CLI
-policies/        policy packs (the bank-ap-reconciler example) and their test cases
+policies/        policy packs (the bank-ap-reconciler and public-sector-intake examples) and their test cases
 alembic/         database migrations
 console/         the approver console (React, Vite), served by the gateway at /console
-examples/        demo tools, mock-idp, the shared scenario and the Claude, OpenAI and Google runtime examples
+examples/        demo tools, mock-idp, the shared scenario, the Claude, OpenAI and Google runtime examples, and the public-sector intake example
 scripts/demo.sh  the end-to-end walkthrough
 tests/           unit tests (no network) and integration tests (against docker compose)
 evals/           threat scenarios, conformance checks and report, evidence-completeness harness

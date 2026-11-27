@@ -64,6 +64,17 @@ HANDLERS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
 
 
 def create_app(gateway_issuer: str | None = None, jwks_loader: Callable[[], dict[str, Any]] | None = None) -> FastAPI:
+    return build_app("Mandatary demo tools", TOOLS, HANDLERS, gateway_issuer, jwks_loader)
+
+
+def build_app(
+    title: str,
+    tools: dict[str, tuple[str, str]],
+    handlers: dict[str, Callable[[dict[str, Any]], dict[str, Any]]],
+    gateway_issuer: str | None = None,
+    jwks_loader: Callable[[], dict[str, Any]] | None = None,
+) -> FastAPI:
+    """A tool server that accepts only exchanged tool tokens: audience, scope and args_digest checked."""
     issuer = gateway_issuer or os.environ.get("MANDATARY_ISSUER", "http://localhost:8080")
     jwks_url = os.environ.get("MANDATARY_JWKS_URL", issuer.rstrip("/") + "/.well-known/jwks.json")
 
@@ -76,18 +87,18 @@ def create_app(gateway_issuer: str | None = None, jwks_loader: Callable[[], dict
     load_jwks = jwks_loader or fetch_jwks
     verifiers = {
         tool_id: ToolTokenVerifier(issuer=issuer, audience=audience, jwks_loader=load_jwks)
-        for tool_id, (audience, _) in TOOLS.items()
+        for tool_id, (audience, _) in tools.items()
     }
-    app = FastAPI(title="Mandatary demo tools")
+    app = FastAPI(title=title)
     # The last requests each tool accepted, kept so tests can inspect what a tool received.
     received: deque[dict[str, Any]] = deque(maxlen=100)
     app.state.received = received
 
     @app.post("/invoke/{tool_id}")
     def invoke(tool_id: str, call: ToolCall, authorization: Annotated[str | None, Header()] = None) -> dict[str, Any]:
-        if tool_id not in TOOLS:
+        if tool_id not in tools:
             raise HTTPException(404, "unknown tool")
-        audience, action = TOOLS[tool_id]
+        audience, action = tools[tool_id]
         scheme, _, token = (authorization or "").partition(" ")
         if scheme != "Bearer" or not token:
             raise HTTPException(401, "tool token required")
@@ -96,7 +107,7 @@ def create_app(gateway_issuer: str | None = None, jwks_loader: Callable[[], dict
         except ToolTokenRejected as exc:
             raise HTTPException(401, f"tool token rejected: {exc}") from exc
         received.append({"tool": tool_id, "authorization": authorization, "claims": claims})
-        return {"tool": tool_id, "corr_id": claims["corr_id"], "data": HANDLERS[tool_id](call.args)}
+        return {"tool": tool_id, "corr_id": claims["corr_id"], "data": handlers[tool_id](call.args)}
 
     @app.get("/received/{tool_id}")
     def last_received(tool_id: str) -> dict[str, Any]:

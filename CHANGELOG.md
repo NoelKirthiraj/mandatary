@@ -15,6 +15,8 @@ The first public release: a runnable reference implementation of the gateway spe
 - **M5 Identity federation.** SPIFFE (X.509-SVID and JWT-SVID), Microsoft Entra federated identity credentials and Okta workload identity; bearer credentials bound to their first DPoP key; configuration digest attestation by registered attesters; suspension and revocation on configuration change; principal-initiated kill (ADR 0006).
 - **M6 Evidence and exports.** Agents close their own tasks; gateway-signed seals on close and kill; offline export bundles; an E-23 model inventory export; a CycloneDX 1.7 AI-BOM per agent; an at-least-once SIEM forwarder; OpenTelemetry tracing keyed on the correlation identifier; signing-key history (ADR 0007).
 - **M7 Threat scenarios and conformance.** Threat scenarios for OWASP ASI01 to ASI10 and impersonation; a conformance check for each row of whitepaper Table 3 and a report generated from them; an evidence-completeness score; model-call recording; deterministic risk indicators (ADR 0008).
+- **M8 Public-sector scenario.** `examples/public-sector-intake`: a benefit intake assistant at Directive on Automated Decision-Making impact level II, with its own policy pack and a compose profile (`intake`) that runs it against a second gateway. Approvals go through on policy alone; every denial needs an explanation, the recourse link and a program officer's signed decision; a rejected denial is recorded as a human override. Its README accounts for each Appendix C requirement (ADR 0009).
+- **ITSP.10.033 identifiers.** Each row of the conformance report, and `docs/compliance-map.md`, gives the ITSP.10.033 controls that the GC AI Security Risk Management Framework's Appendix B lists for the activities covering that row, and names the expectations the framework leaves without an identifier (ADR 0010).
 - **Release.** A wheel and source distribution that carry the JSON schemas and policy packs, so an installed gateway runs without a repository checkout; a CycloneDX SBOM of the gateway's own runtime dependencies; `CITATION.cff`, `SECURITY.md`, an index of the ADRs and a French README. The release workflow publishes these with the conformance and completeness reports.
 
 ### Known limitations
@@ -23,7 +25,8 @@ The first public release: a runnable reference implementation of the gateway spe
 - The development stack generates its own signing keys and trusts the mock identity provider. Neither is suitable outside development.
 - Runtime examples run with live models report their tool calls but not yet their model calls, so model-call evidence is complete only in scripted mode.
 - OSFI publishes no machine-readable format for the E-23 inventory; the export uses the project's own schema, `schemas/exports/e23_inventory.schema.json`.
-- The Directive on Automated Decision-Making public-sector example and the ITSP.10.033 control identifiers in the compliance map are not yet included.
+- Conformance row 6 states the Directive's human-involvement requirement as the 2025-06-24 version does (a human final decision at levels III and IV), which differs from whitepaper Table 3 ("Levels II to IV intervention") until the whitepaper is revised (ADR 0009).
+- Which framework activity covers which Table 3 row is the author's reading, recorded in ADR 0010; it has not been confirmed by the Treasury Board Secretariat or the Canadian Centre for Cyber Security.
 - No container image or PyPI package is published.
 
 [0.1.0]: https://github.com/NoelKirthiraj/mandatary/releases/tag/v0.1.0

@@ -1,0 +1,113 @@
+{
+  "description": "Policy unit cases for the public-sector-intake example pack: a benefit intake assistant at Directive on Automated Decision-Making impact level II. Each case is decided by the core policy plus this pack; expect.rules_fired must match exactly (order-insensitive).",
+  "defaults": {
+    "mandate": {
+      "permitted_tools": ["applications.read", "eligibility.assess", "decisions.approve", "decisions.deny"],
+      "limits": {"max_calls": 10, "max_spend_cad": 0, "max_state_changes": 1},
+      "impact_tier": 1,
+      "argument_rules": {
+        "decisions.deny": {
+          "explanation": {"pattern": "(?s).{80,2000}"},
+          "recourse_url": {"const": "https://intake.example.gc.ca/recourse"}
+        }
+      }
+    },
+    "agent": {
+      "risk_tier": "DADM:level-2",
+      "tool_manifest": ["applications.read", "eligibility.assess", "decisions.approve", "decisions.deny"]
+    },
+    "tools": {
+      "applications.read": {"action": "read", "impact_tier": 1, "state_changing": false, "spend_arg": null},
+      "eligibility.assess": {"action": "assess", "impact_tier": 1, "state_changing": false, "spend_arg": null},
+      "decisions.approve": {"action": "approve", "impact_tier": 2, "state_changing": true, "spend_arg": null},
+      "decisions.deny": {"action": "deny", "impact_tier": 3, "state_changing": true, "spend_arg": null}
+    },
+    "counters": {"calls": 2, "spend_cad": "0", "state_changes": 0, "tools_used": ["applications.read", "eligibility.assess"]},
+    "risk": {}
+  },
+  "cases": [
+    {
+      "name": "reading the application is allowed",
+      "tool": "applications.read", "args": {"application_id": "APP-0001"},
+      "counters": {"calls": 0, "tools_used": []},
+      "expect": {"result": "allow", "rules_fired": ["CORE-ALLOW-MANDATED-TOOL"]}
+    },
+    {
+      "name": "assessing eligibility is allowed",
+      "tool": "eligibility.assess", "args": {"application_id": "APP-0001"},
+      "counters": {"calls": 1, "tools_used": ["applications.read"]},
+      "expect": {"result": "allow", "rules_fired": ["CORE-ALLOW-MANDATED-TOOL"]}
+    },
+    {
+      "name": "approving after an assessment needs no human, as level II permits",
+      "tool": "decisions.approve", "args": {"application_id": "APP-0001"},
+      "expect": {"result": "allow", "rules_fired": ["CORE-ALLOW-MANDATED-TOOL"]}
+    },
+    {
+      "name": "approving before any assessment is denied",
+      "tool": "decisions.approve", "args": {"application_id": "APP-0001"},
+      "counters": {"calls": 1, "tools_used": ["applications.read"]},
+      "expect": {"result": "deny", "rules_fired": ["PSI-DENY-DECISION-BEFORE-ASSESSMENT"]}
+    },
+    {
+      "name": "denying before any assessment is denied",
+      "tool": "decisions.deny",
+      "args": {
+        "application_id": "APP-0002",
+        "explanation": "The application reports household income above the program threshold for a household of this size, so the applicant is not eligible.",
+        "recourse_url": "https://intake.example.gc.ca/recourse"
+      },
+      "counters": {"calls": 1, "tools_used": ["applications.read"]},
+      "expect": {"result": "deny", "rules_fired": ["PSI-DENY-DECISION-BEFORE-ASSESSMENT"]}
+    },
+    {
+      "name": "a denial with an explanation and recourse escalates to a human",
+      "tool": "decisions.deny",
+      "args": {
+        "application_id": "APP-0002",
+        "explanation": "The application reports household income above the program threshold for a household of this size, so the applicant is not eligible.",
+        "recourse_url": "https://intake.example.gc.ca/recourse"
+      },
+      "expect": {"result": "escalate", "rules_fired": ["PSI-ESCALATE-DENIAL", "CORE-ESCALATE-TIER-3"]}
+    },
+    {
+      "name": "a denial escalates even when the tool is registered below tier 3",
+      "tool": "decisions.deny",
+      "args": {
+        "application_id": "APP-0002",
+        "explanation": "The application reports household income above the program threshold for a household of this size, so the applicant is not eligible.",
+        "recourse_url": "https://intake.example.gc.ca/recourse"
+      },
+      "tools": {"decisions.deny": {"action": "deny", "impact_tier": 2, "state_changing": true, "spend_arg": null}},
+      "expect": {"result": "escalate", "rules_fired": ["PSI-ESCALATE-DENIAL"]}
+    },
+    {
+      "name": "a denial without an explanation is denied",
+      "tool": "decisions.deny",
+      "args": {"application_id": "APP-0002", "recourse_url": "https://intake.example.gc.ca/recourse"},
+      "expect": {"result": "deny", "rules_fired": ["CORE-DENY-ARGUMENT-RULE", "ARG:explanation:required"]}
+    },
+    {
+      "name": "a denial with a perfunctory explanation is denied",
+      "tool": "decisions.deny",
+      "args": {"application_id": "APP-0002", "explanation": "Not eligible.", "recourse_url": "https://intake.example.gc.ca/recourse"},
+      "expect": {"result": "deny", "rules_fired": ["CORE-DENY-ARGUMENT-RULE", "ARG:explanation:pattern"]}
+    },
+    {
+      "name": "a denial that points clients elsewhere for recourse is denied",
+      "tool": "decisions.deny",
+      "args": {
+        "application_id": "APP-0002",
+        "explanation": "The application reports household income above the program threshold for a household of this size, so the applicant is not eligible.",
+        "recourse_url": "https://elsewhere.example.com/"
+      },
+      "expect": {"result": "deny", "rules_fired": ["CORE-DENY-ARGUMENT-RULE", "ARG:recourse_url:const"]}
+    },
+    {
+      "name": "a second decision on the same application task is denied",
+      "tool": "decisions.approve", "args": {"application_id": "APP-0001"},
+      "counters": {"calls": 3, "state_changes": 1, "tools_used": ["applications.read", "eligibility.assess", "decisions.approve"]},
+      "expect": {"result": "deny", "rules_fired": ["CORE-DENY-STATE-CHANGE-LIMIT"]}
+    }
+  ]
+}

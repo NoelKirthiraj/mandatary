@@ -76,6 +76,11 @@ def build_report(rows: tuple[Row, ...], results: dict[int, list[CheckResult]], m
                 "status": _status(checks),
                 "checks": [{"check": c.nodeid, "outcome": c.outcome} for c in checks],
                 "scope_note": row.scope_note,
+                "itsp": {
+                    "activities": list(row.itsp_activities),
+                    "controls": list(row.itsp_controls),
+                    "note": row.itsp_note,
+                },
             }
         )
     return {
@@ -112,6 +117,19 @@ def render_markdown(report: dict[str, Any]) -> str:
     if notes:
         lines += ["", "## Scope notes", ""]
         lines += [f"- **Row {r['row']}.** {r['scope_note']}" for r in notes]
+    lines += [
+        "",
+        "## ITSP.10.033 controls",
+        "",
+        "From the GC AI Security Risk Management Framework, Appendix B (see docs/compliance-map.md).",
+        "",
+        "| Row | Appendix B activities | ITSP.10.033 controls |",
+        "| --- | --- | --- |",
+    ]
+    for row in report["rows"]:
+        itsp = row["itsp"]
+        note = f" {itsp['note']}" if itsp["note"] else ""
+        lines.append(f"| {row['row']} | {', '.join(itsp['activities'])} | {', '.join(itsp['controls'])}{note} |")
     lines += ["", "## Checks", ""]
     for row in report["rows"]:
         for check in row["checks"]:

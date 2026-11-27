@@ -59,7 +59,7 @@ def test_case(pack: Path, defaults: dict[str, Any], case: dict[str, Any]) -> Non
         config=agent_config(agent_overrides.pop("tool_manifest")),
         **agent_overrides,
     )
-    tool = defaults["tools"][case["tool"]]
+    tool = {**defaults["tools"], **case.get("tools", {})}[case["tool"]]
     invocation = Invocation(
         tool=case["tool"],
         action=tool["action"],
