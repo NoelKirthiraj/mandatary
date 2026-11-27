@@ -32,3 +32,4 @@ console/dist/
 
 # Dev adapter generated keys and local database
 .mandatary/
+reports/

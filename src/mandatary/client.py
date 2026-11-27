@@ -101,6 +101,15 @@ class AgentClient:
         response = self.http.post(url, json=body, headers=self._auth("POST", url))
         return response.status_code, dict(_json(response))
 
+    def record_model_call(
+        self, provider: str, model: str, input_digest: str, output_digest: str
+    ) -> tuple[int, dict[str, Any]]:
+        """Report a model invocation by the digests of its input and output (ADR 0008)."""
+        url = self._url("/v1/model-calls")
+        body = {"provider": provider, "model": model, "input_digest": input_digest, "output_digest": output_digest}
+        response = self.http.post(url, json=body, headers=self._auth("POST", url))
+        return response.status_code, dict(_json(response))
+
     def delegate(self, child: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         """Ask for an attenuated mandate for a subagent. 201 carries the gateway-signed mandate."""
         url = self._url("/v1/delegations")

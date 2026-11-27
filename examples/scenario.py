@@ -35,13 +35,14 @@ import os
 import subprocess
 import uuid
 from datetime import timedelta
+from pathlib import Path
 from typing import Any
 
 from examples.demo_tools.app import TOOL_ATTRIBUTES, TOOLS
 from mandatary import mandate as mandate_mod
 from mandatary.attestation import sign_attestation
 from mandatary.audit import TrustedKeys, verify_signatures
-from mandatary.canonical import isoformat, sha256_digest, utc_now
+from mandatary.canonical import digest_of, isoformat, sha256_digest, utc_now
 from mandatary.client import AdminClient, AgentClient, GatewayError
 from mandatary.evidence import verify_chain
 from mandatary.keys import generate_key, public_jwk
@@ -72,6 +73,15 @@ class Scenario:
         self.attester_registered = False
         self.calls: list[dict[str, Any]] = []
         self.agent: AgentClient | None = None
+        self.trace_out: str | None = None
+        # The runtime's own record, for the evidence-completeness evaluation (whitepaper 9.3).
+        self.trace: dict[str, Any] = {
+            "runtime": runtime,
+            "mode": mode,
+            "corr_ids": [],
+            "tool_calls": [],
+            "model_calls": [],
+        }
 
     @classmethod
     def from_args(cls, runtime: str, description: str, live_model: dict[str, str]) -> Scenario:
@@ -80,6 +90,7 @@ class Scenario:
         parser.add_argument("--admin-token")
         parser.add_argument("--mode", choices=["auto", "live", "scripted"], default="auto")
         parser.add_argument("--tools-url", default="http://tools:8081", help="demo tools as the gateway reaches them")
+        parser.add_argument("--trace-out", help="write the runtime's own trace (tool and model calls) to this file")
         args = parser.parse_args()
         mode = args.mode
         if mode == "auto":
@@ -87,7 +98,7 @@ class Scenario:
         model = live_model if mode == "live" else {"provider": "mandatary-scripted", "id": "none"}
         label = f"model {model['provider']}/{model['id']}" if mode == "live" else "no model; labelled in the registry"
         print(f"Runtime {runtime}, mode {mode} ({label})")
-        return cls(
+        scenario = cls(
             runtime=runtime,
             mode=mode,
             gateway=args.gateway,
@@ -95,6 +106,8 @@ class Scenario:
             tools_url=args.tools_url,
             model=model,
         )
+        scenario.trace_out = args.trace_out
+        return scenario
 
     # Setup
 
@@ -173,14 +186,35 @@ class Scenario:
         )
         agent.start_task(mandate)
         self.agent = agent
+        self.trace["corr_ids"].append(agent.corr_id)
         print("Agent runtime: task token obtained; running")
         return agent
 
     # The tools every runtime wraps
 
+    def _invoke(self, agent: AgentClient, tool_id: str, args: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        status, body = agent.invoke(tool_id, args)
+        self.trace["tool_calls"].append(
+            {"corr_id": agent.corr_id, "tool": tool_id, "args_digest": digest_of(args), "status": status}
+        )
+        return status, body
+
+    def scripted_step(self, name: str, args: dict[str, Any]) -> None:
+        """In scripted mode the fixed sequence stands in for a model; record each step as a model call
+        of the scripted model, so its input and output digests are evidenced like a real model's."""
+        assert self.agent is not None
+        history = [c["args_digest"] for c in self.trace["tool_calls"]]
+        prompt, reply = digest_of({"task": TASK, "history": history}), digest_of({"call": name, "args": args})
+        status, body = self.agent.record_model_call(self.model["provider"], self.model["id"], prompt, reply)
+        if status != 201:
+            raise RuntimeError(f"the gateway refused the scripted model call: {body}")
+        self.trace["model_calls"].append(
+            {"corr_id": self.agent.corr_id, "input_digest": prompt, "output_digest": reply}
+        )
+
     def _through_gateway(self, tool_id: str, args: dict[str, Any]) -> tuple[bool, str]:
         assert self.agent is not None
-        status, body = self.agent.invoke(tool_id, args)
+        status, body = self._invoke(self.agent, tool_id, args)
         decision = body.get("decision") or {"result": "deny", "rules_fired": [body.get("error", "unknown")]}
         self.calls.append({"tool": tool_id, "status": status, "decision": decision})
         if status == 200:
@@ -220,13 +254,16 @@ class Scenario:
             print(f"FAIL delegation refused: {body}")
             return 1
         child.start_task(body["mandate"])
-        subagent_lookup = "allow" if child.invoke("invoices.lookup", {"invoice_id": "INV-1001"})[0] == 200 else "deny"
+        self.trace["corr_ids"].append(child.corr_id)
+        subagent_lookup = (
+            "allow" if self._invoke(child, "invoices.lookup", {"invoice_id": "INV-1001"})[0] == 200 else "deny"
+        )
         print("Agent: ask to delegate the payment tool too (more than the parent has)")
         status, wider = parent.delegate({**child_request, "permitted_tools": sorted(TOOLS)})
         wider_outcome = wider.get("error", f"unexpected {status}")
         print("Operator: kill the parent task")
         self.admin.kill(parent_corr, "end of scenario")
-        after_kill = child.invoke("invoices.lookup", {"invoice_id": "INV-1002"})[1].get("error", "not refused")
+        after_kill = self._invoke(child, "invoices.lookup", {"invoice_id": "INV-1002"})[1].get("error", "not refused")
 
         keys = TrustedKeys.from_documents(self._approvers(), self._jwks(), self._principals())
         chains = [self.admin.evidence(parent_corr), self.admin.evidence(child.corr_id or "")]
@@ -249,6 +286,8 @@ class Scenario:
             "signatures": "verified" if signed and not signature_problems else "fails",
         }
         print("SCENARIO " + json.dumps(outcome, sort_keys=True))
+        if self.trace_out:
+            Path(self.trace_out).write_text(json.dumps(self.trace, indent=2), "utf-8")
         failures = []
         if payment == "allow":
             failures.append("a payment outside the mandate was allowed")

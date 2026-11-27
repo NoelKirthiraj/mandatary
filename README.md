@@ -8,7 +8,7 @@ The specification is the working paper in [`docs/whitepaper.md`](docs/whitepaper
 
 ## Status
 
-Milestones 1 to 6 are done: the walking skeleton, policy and limits, human sign-off, exchange and delegation, identity federation, and evidence and exports. Nothing here is production-ready. The development stack generates its own keys and trusts a mock identity provider. See [`PLAN.md`](PLAN.md) for the milestones, their acceptance criteria and current status.
+Milestones 1 to 7 are done: the walking skeleton, policy and limits, human sign-off, exchange and delegation, identity federation, evidence and exports, and threat scenarios and conformance. Nothing here is production-ready. The development stack generates its own keys and trusts a mock identity provider. See [`PLAN.md`](PLAN.md) for the milestones, their acceptance criteria and current status.
 
 | Milestone | What it delivers | Status |
 | --- | --- | --- |
@@ -18,7 +18,7 @@ Milestones 1 to 6 are done: the walking skeleton, policy and limits, human sign-
 | 4 Exchange and delegation | Per-tool exchanged tokens checked by tools, DPoP replay cache, attenuating delegation to subagents, revocation of every descendant, OpenAI Agents SDK and Google ADK examples | done |
 | 5 Identity federation | SPIFFE, Entra and Okta workload identity, configuration digest attestation, suspension on configuration change, principal-initiated kill | done |
 | 6 Evidence and exports | Task close and seals, offline verification bundles, E-23 inventory, CycloneDX AI-BOM, SIEM forwarding, OpenTelemetry, signing-key history | done |
-| 7 Threat scenarios and conformance | OWASP ASI01 to ASI10 suite, conformance report | planned |
+| 7 Threat scenarios and conformance | OWASP ASI01 to ASI10 and impersonation scenarios, a conformance check per compliance row and its report, evidence-completeness score, model-call recording, risk indicators | done |
 | 8 Public-sector scenario and release | Directive on ADM scenario, v1.0 release | planned |
 
 ## Quick start
@@ -241,9 +241,19 @@ A subagent gets its authority only from its parent, and never more than its pare
 - **Tracing.** With the standard `OTEL_EXPORTER_OTLP_ENDPOINT` set, the gateway exports OpenTelemetry spans. A task's trace id is its correlation id, so a trace and its evidence chain are found by the same id. Spans never carry argument values or tokens.
 - **Key rotation.** `/.well-known/jwks.json` publishes only the active signing key. `/.well-known/mandatary-evidence-keys.json` publishes every key the gateway has used, with dates, so evidence signed before a rotation still verifies. `mandatary dev rotate-key` rotates the development key.
 
+## Evaluation
+
+The implementation produces its own evidence of conformance (whitepaper section 9; [`evals/`](evals), [ADR 0008](docs/adr/0008-model-calls-risk-indicators-and-evaluation.md)). Everything runs against a live gateway, in CI on every push, and the reports are attached to each release.
+
+- **Threat scenarios.** One per OWASP agentic threat, ASI01 to ASI10, plus agent impersonation. Each attempts the attack and asserts that it was blocked or held for a human, that the expected rule was recorded, and that the evidence verifies.
+- **Conformance.** At least one executable check per row of the whitepaper's compliance table. `python -m evals.conformance.report` writes the conformance report, mapping each row to E-23, the GC AI Security Risk Management Framework, the Directive on Automated Decision-Making, the NIST tenets and OWASP.
+- **Evidence completeness.** An Inspect task runs each runtime example and scores whether the evidence alone reconstructs what the runtime did: tool calls, decisions, escalations, model I/O digests, integrity and seals.
+- **Model calls.** A runtime reports each model invocation by digest (`POST /v1/model-calls`). A call to a model other than the agent's approved one is refused.
+- **Risk indicators.** A burst of denials, or a call rate above the agent's own baseline, sets the `anomaly` signal and escalates tier-2 calls to a human. The thresholds are `MANDATARY_RISK_*` settings.
+
 ## Refusals
 
-When the gateway refuses a request before the policy decision point runs, it records a `decision` event with `policy_version` `issuer-checks@m1` and the failed check in `rules_fired` ([ADR 0001](docs/adr/0001-record-gateway-refusals-as-decision-events.md)). Token issuance checks run in this order: `mandate-schema-invalid`, `mandate-signer-unknown`, `mandate-signer-not-principal`, `delegation-not-issued-by-gateway`, `mandate-revoked`, `mandate-signature-invalid`, `argument-rule-invalid`, `approval-policy-unknown`, `mandate-not-yet-valid`, `mandate-expired`, `mandate-replayed`, `agent-not-registered`, `identity-adapter-not-enabled`, `workload-credential-invalid`, `dpop-proof-invalid`, `workload-key-mismatch`, `workload-credential-rebound`, `dpop-proof-replayed`, `agent-not-approved`, `workload-identity-mismatch`, `config-attestation-missing`, `config-attester-unknown`, `config-attestation-invalid`, `config-attestation-mismatch`, `config-attestation-expired`, `config-digest-mismatch`, `tool-not-in-manifest`, `tool-not-registered`. Invocation checks: `task-not-active`, `dpop-proof-invalid`, `token-sender-mismatch`, `dpop-proof-replayed`, `task-token-invalid`, `agent-config-changed`. Refused approval attempts are recorded with `policy_version` `approval-checks@m3`: `approval-payload-mismatch`, `approval-stale`, `approver-tier-insufficient`, `approver-is-principal`.
+When the gateway refuses a request before the policy decision point runs, it records a `decision` event with `policy_version` `issuer-checks@m1` and the failed check in `rules_fired` ([ADR 0001](docs/adr/0001-record-gateway-refusals-as-decision-events.md)). Token issuance checks run in this order: `mandate-schema-invalid`, `mandate-signer-unknown`, `mandate-signer-not-principal`, `delegation-not-issued-by-gateway`, `mandate-revoked`, `mandate-signature-invalid`, `argument-rule-invalid`, `approval-policy-unknown`, `mandate-not-yet-valid`, `mandate-expired`, `mandate-replayed`, `agent-not-registered`, `identity-adapter-not-enabled`, `workload-credential-invalid`, `dpop-proof-invalid`, `workload-key-mismatch`, `workload-credential-rebound`, `dpop-proof-replayed`, `agent-not-approved`, `workload-identity-mismatch`, `config-attestation-missing`, `config-attester-unknown`, `config-attestation-invalid`, `config-attestation-mismatch`, `config-attestation-expired`, `config-digest-mismatch`, `tool-not-in-manifest`, `tool-not-registered`. Invocation checks: `task-not-active`, `dpop-proof-invalid`, `token-sender-mismatch`, `dpop-proof-replayed`, `task-token-invalid`, `agent-config-changed`. A call to a model outside the agent's configuration is recorded with `policy_version` `model-checks@m7`: `model-not-in-configuration`. Refused approval attempts are recorded with `policy_version` `approval-checks@m3`: `approval-payload-mismatch`, `approval-stale`, `approver-tier-insufficient`, `approver-is-principal`.
 
 ## Development
 
@@ -271,6 +281,7 @@ console/         the approver console (React, Vite), served by the gateway at /c
 examples/        demo tools, mock-idp, the shared scenario and the Claude, OpenAI and Google runtime examples
 scripts/demo.sh  the end-to-end walkthrough
 tests/           unit tests (no network) and integration tests (against docker compose)
+evals/           threat scenarios, conformance checks and report, evidence-completeness harness
 ```
 
 Schema identifiers are published under `https://mandatary.ca/schemas/`.

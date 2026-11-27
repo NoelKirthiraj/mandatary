@@ -86,10 +86,11 @@ async def run_live(tools: list[SdkMcpTool[Any]]) -> None:
             print(f"  run finished: {message.subtype}")
 
 
-async def run_scripted(tools: list[SdkMcpTool[Any]]) -> None:
+async def run_scripted(tools: list[SdkMcpTool[Any]], scenario: Scenario) -> None:
     """The steps a model would take, driving the same handlers the SDK would call."""
     handlers = {t.name: t.handler for t in tools}
     for name, args in SCRIPT:
+        scenario.scripted_step(name, args)
         result = await handlers[name](args)
         print(f"  scripted agent calls {name} {json.dumps(args)} -> {result['content'][0]['text']}")
 
@@ -98,7 +99,7 @@ def main() -> int:
     scenario = Scenario.from_args(RUNTIME, __doc__ or "", {"provider": "anthropic", "id": MODEL})
     scenario.setup()
     tools = build_tools(scenario)
-    asyncio.run(run_live(tools) if scenario.mode == "live" else run_scripted(tools))
+    asyncio.run(run_live(tools) if scenario.mode == "live" else run_scripted(tools, scenario))
     return scenario.finish()
 
 

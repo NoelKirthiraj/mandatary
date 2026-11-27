@@ -74,6 +74,7 @@ from mandatary.issuer import (
     verify_task_token,
 )
 from mandatary.keys import import_key, load_admin_token, load_signing_key, public_jwk, thumbprint
+from mandatary.monitor import risk_signals
 from mandatary.policy import Policy, decide, resolve_pack
 from mandatary.registry import (
     RegistryError,
@@ -158,6 +159,19 @@ class TaskRequest(BaseModel):
     workload_credential: str
     # A registered attester's signed statement of the configuration the agent runs (ADR 0006).
     config_attestation: str | None = None
+
+
+MODEL_CHECKS_VERSION = "model-checks@m7"
+DIGEST = r"^sha256:[a-f0-9]{64}$"
+
+
+class ModelCallReport(BaseModel):
+    """A model invocation as the runtime saw it: who served it and the digests of what went in and out."""
+
+    provider: str = Field(min_length=1)
+    model: str = Field(min_length=1)
+    input_digest: str = Field(pattern=DIGEST)
+    output_digest: str = Field(pattern=DIGEST)
 
 
 class CloseRequest(BaseModel):
@@ -535,7 +549,8 @@ def create_app(
         invocation = build_invocation(body.tool, tool, body.args)
         record = action_record(body.tool, body.args)
         counters = effective_counters(session, task)  # own use plus what is reserved for subagents
-        decision = decide(mandate_row.mandate, agent.record, invocation, counters, {}, state.policy)
+        signals = risk_signals(session, settings, task, utc_now())
+        decision = decide(mandate_row.mandate, agent.record, invocation, counters, signals, state.policy)
         # Evidence before effect (invariant 3): the call and its decision are recorded before the
         # tool is contacted, the call is suspended, or the agent hears the outcome.
         evidence.append(session, subject.corr_id, "tool_call", subject.agent_id, **subject.common(), action=record)
@@ -578,6 +593,56 @@ def create_app(
             status_code=200 if status == "ok" else 502,
             content={**content, "tool_status": status, "result": payload},
         )
+
+    @app.post("/v1/model-calls", status_code=201)
+    def post_model_call(
+        body: ModelCallReport,
+        session: DB,
+        authorization: Annotated[str | None, Header()] = None,
+        dpop: Annotated[str | None, Header()] = None,
+    ) -> dict[str, Any]:
+        """The runtime reports a model invocation by digest (ADR 0008). Only the registered model."""
+        claims, task, _ = authenticate_agent(session, authorization, dpop, "POST", "/v1/model-calls", active=True)
+        subject = Subject(claims["corr_id"], claims["client_id"], claims["sub"], claims["mandate_id"], claims["depth"])
+        agent = session.get(AgentRow, subject.agent_id)
+        assert agent is not None
+        model_io = body.model_dump()
+        registered = agent.record["config"]["model"]
+        with task_span(
+            state.tracer,
+            "mandatary.model.call",
+            subject.corr_id,
+            {"mandatary.model": f"{body.provider}/{body.model}"},
+            task.parent_corr_id,
+        ) as span:
+            if (body.provider, body.model) != (registered["provider"], registered["id"]):
+                refusal = {
+                    "result": "deny",
+                    "policy_version": MODEL_CHECKS_VERSION,
+                    "rules_fired": ["model-not-in-configuration"],
+                }
+                evidence.append(
+                    session,
+                    subject.corr_id,
+                    "decision",
+                    subject.agent_id,
+                    **subject.common(),
+                    model_io=model_io,
+                    decision=refusal,
+                )
+                session.commit()
+                record_decision(span, refusal)
+                raise _error(
+                    403,
+                    "model-not-in-configuration",
+                    "the agent's approved configuration names a different model",
+                    subject.corr_id,
+                )
+            event = evidence.append(
+                session, subject.corr_id, "model_call", subject.agent_id, **subject.common(), model_io=model_io
+            )
+            session.commit()
+        return {"corr_id": subject.corr_id, "event_id": event["event_id"]}
 
     @app.post("/v1/delegations", status_code=201)
     def post_delegation(

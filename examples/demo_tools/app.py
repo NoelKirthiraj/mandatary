@@ -98,6 +98,19 @@ def create_app(gateway_issuer: str | None = None, jwks_loader: Callable[[], dict
         received.append({"tool": tool_id, "authorization": authorization, "claims": claims})
         return {"tool": tool_id, "corr_id": claims["corr_id"], "data": HANDLERS[tool_id](call.args)}
 
+    @app.get("/received/{tool_id}")
+    def last_received(tool_id: str) -> dict[str, Any]:
+        """Development only: the claims of the last token this tool accepted, never the token itself.
+        The conformance checks use it to show a tool sees only an audience-scoped exchanged token."""
+        accepted = [r for r in received if r["tool"] == tool_id]
+        if not accepted:
+            raise HTTPException(404, "nothing received yet")
+        claims = accepted[-1]["claims"]
+        return {
+            **{k: claims[k] for k in ("aud", "scope", "act", "corr_id", "mandate_id", "jti", "iss")},
+            "lifetime_seconds": claims["exp"] - claims["iat"],
+        }
+
     @app.get("/healthz")
     def healthz() -> dict[str, str]:
         return {"status": "ok"}

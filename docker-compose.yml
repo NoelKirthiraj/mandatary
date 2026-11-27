@@ -75,6 +75,9 @@ services:
       MANDATARY_ISSUER: ${MANDATARY_ISSUER:-http://localhost:8080}
       MANDATARY_JWKS_URL: http://gateway:8080/.well-known/jwks.json
     command: ["uvicorn", "examples.demo_tools.app:create_app", "--factory", "--host", "0.0.0.0", "--port", "8081"]
+    # Exposed for the conformance checks, which read what a tool received (GET /received/{tool}).
+    ports:
+      - "8081:8081"
 
   # Crypto helpers for scripts/demo.sh (keygen, mandate signing, DPoP proofs). It holds the demo
   # agent's and principal's keys in its own volume, never the gateway's.

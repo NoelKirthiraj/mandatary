@@ -32,6 +32,9 @@ examples = [
     "google-adk>=2.15.1",
     "openai-agents>=0.26.0",
 ]
+evals = [
+    "inspect-ai>=0.3.292",
+]
 
 [build-system]
 requires = ["hatchling"]
@@ -56,7 +59,7 @@ packages = ["src/mandatary"]
 [tool.mypy]
 strict = true
 python_version = "3.12"
-files = ["src", "tests", "examples", "alembic"]
+files = ["src", "tests", "examples", "alembic", "evals"]
 # Each runtime example is a script named agent.py; check them one at a time: scripts/typecheck.sh
 exclude = ["^examples/[^/]+/agent\\.py$"]
 explicit_package_bases = true
@@ -72,6 +75,9 @@ pythonpath = ["."]
 markers = [
     "integration: runs against the Docker Compose stack (needs MANDATARY_URL)",
     "e2e: drives the console in a browser against the Docker Compose stack (needs MANDATARY_URL, playwright)",
+    "scenario: a threat scenario run against a live gateway (evals/threat_scenarios)",
+    "conformance(row): a conformance check for a row of whitepaper Table 3 (evals/conformance)",
+    "completeness: the evidence-completeness evaluation (evals/harness)",
 ]
 addopts = "-m 'not integration and not e2e'"
 

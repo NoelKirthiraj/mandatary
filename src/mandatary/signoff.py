@@ -54,12 +54,13 @@ from mandatary.approvals import (
     signer_kid,
     verify_signed_payload,
 )
-from mandatary.canonical import isoformat
+from mandatary.canonical import isoformat, utc_now
 from mandatary.config import Settings
 from mandatary.db import AgentRow, ApprovalRow, ApproverRow, MandateRow, PrincipalKeyRow, TaskRow, ToolRow
 from mandatary.delegation import child_tasks, effective_counters, release_reservation, revoke_unused
 from mandatary.execution import Subject, action_record, aware, build_invocation, execute
 from mandatary.keys import import_key
+from mandatary.monitor import risk_signals
 from mandatary.policy import Decision, Invocation, Policy, decide, effective_tier, parse_amount
 from mandatary.sealing import seal
 
@@ -274,7 +275,8 @@ class Signoff:
             refusal = _check_refusal("tool-not-registered")
         else:
             counters = effective_counters(session, task)
-            recheck = decide(mandate.mandate, agent.record, invocation, counters, {}, self.policy)
+            signals = risk_signals(session, self.settings, task, utc_now())
+            recheck = decide(mandate.mandate, agent.record, invocation, counters, signals, self.policy)
             if recheck.result == "deny":
                 refusal = recheck.as_evidence()  # approval never overrides a deny
         if refusal is not None or tool is None:

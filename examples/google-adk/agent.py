@@ -67,10 +67,11 @@ async def run_live(tools: list[FunctionTool], model: str) -> None:
                 print(f"  agent calls {part.function_call.name} {dict(part.function_call.args or {})}")
 
 
-async def run_scripted(tools: list[FunctionTool]) -> None:
+async def run_scripted(tools: list[FunctionTool], scenario: Scenario) -> None:
     """The steps a model would take, invoking the functions the same ADK FunctionTool objects wrap."""
     by_name = {t.name: t for t in tools}
     for name, args in SCRIPT:
+        scenario.scripted_step(name, args)
         result = await by_name[name].func(**args)
         print(f"  scripted agent calls {name} {args} -> {result}")
 
@@ -83,7 +84,7 @@ def main() -> int:
         return 2
     scenario.setup()
     tools = build_tools(scenario)
-    asyncio.run(run_live(tools, model_name) if scenario.mode == "live" else run_scripted(tools))
+    asyncio.run(run_live(tools, model_name) if scenario.mode == "live" else run_scripted(tools, scenario))
     return scenario.finish()
 
 

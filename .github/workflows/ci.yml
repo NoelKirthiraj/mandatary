@@ -36,6 +36,8 @@ jobs:
     name: compose stack, demo, integration, examples
     runs-on: ubuntu-latest
     needs: checks
+    permissions:
+      contents: write  # on release tags, attach the conformance and completeness reports
     steps:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v10.4.0
@@ -51,6 +53,33 @@ jobs:
           uv run pytest -m e2e -q
         env:
           MANDATARY_URL: http://localhost:8080
+      - name: threat scenarios (OWASP ASI01 to ASI10, impersonation)
+        run: uv run pytest evals/threat_scenarios -m scenario -q
+        env:
+          MANDATARY_URL: http://localhost:8080
+      - name: conformance report
+        run: uv run python -m evals.conformance.report --out reports
+        env:
+          MANDATARY_URL: http://localhost:8080
+      - name: evidence completeness (Inspect)
+        run: uv run python -m evals.harness.completeness --out reports
+        env:
+          MANDATARY_URL: http://localhost:8080
+      - if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: reports
+          path: reports/
+          if-no-files-found: ignore
+      - name: attach reports to the release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 \
+            || gh release create "$GITHUB_REF_NAME" --prerelease --title "$GITHUB_REF_NAME" --notes "Release $GITHUB_REF_NAME"
+          gh release upload "$GITHUB_REF_NAME" reports/conformance-report.md reports/conformance-report.json \
+            reports/completeness-report.json --clobber
       # The integration tests above run all three runtime examples in scripted mode. On release
       # tags, the same tests also run each example with a live model whose key is configured.
       - name: runtime examples with live models (release tags only)

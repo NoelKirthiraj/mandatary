@@ -62,6 +62,13 @@ class Settings(BaseSettings):
     # How often pending approvals past their deadline are resolved to their fallback. 0 disables
     # the background sweep (a deadline is still enforced whenever an approval is read).
     approval_sweep_seconds: float = 5.0
+    # Risk indicators (R11): a burst of denials, or a call rate above the agent's own baseline,
+    # raises the next tier-2 call to human approval. See mandatary.monitor.
+    risk_window: int = 10
+    risk_deny_burst: int = 3
+    risk_baseline_tasks: int = 3
+    risk_rate_factor: float = 3.0
+    risk_max_calls_per_minute: int = 30
     # SIEM forwarding: newline-delimited JSON to an HTTP ingestion endpoint. Off when unset.
     siem_url: str | None = None
     siem_token: str | None = None

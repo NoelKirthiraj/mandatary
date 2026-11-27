@@ -69,10 +69,11 @@ async def run_live(tools: list[FunctionTool]) -> None:
     print(f"  agent: {result.final_output}")
 
 
-async def run_scripted(tools: list[FunctionTool]) -> None:
+async def run_scripted(tools: list[FunctionTool], scenario: Scenario) -> None:
     """The steps a model would take, invoking the same FunctionTool objects the SDK would."""
     by_name = {t.name: t for t in tools}
     for name, args in SCRIPT:
+        scenario.scripted_step(name, args)
         arguments = json.dumps(args)
         context = ToolContext(
             context=None, tool_name=name, tool_call_id=f"call-{uuid.uuid4().hex[:8]}", tool_arguments=arguments
@@ -86,7 +87,7 @@ def main() -> int:
     scenario = Scenario.from_args(RUNTIME, __doc__ or "", model)
     scenario.setup()
     tools = build_tools(scenario)
-    asyncio.run(run_live(tools) if scenario.mode == "live" else run_scripted(tools))
+    asyncio.run(run_live(tools) if scenario.mode == "live" else run_scripted(tools, scenario))
     return scenario.finish()
 
 
