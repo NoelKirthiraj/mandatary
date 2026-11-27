@@ -12,7 +12,7 @@ Not a credential vault. Not an agent-quality evaluation harness. Not an MCP gate
 
 ## Invariants (never violate these; tests assert them)
 
-1. No code path issues a task token without (a) a mandate whose signature verifies, (b) an agent record in the registry whose workload identity and configuration digest match the caller, and (c) every permitted tool in the mandate present in the agent's registered manifest.
+1. No code path issues a task token without (a) a mandate whose signature verifies, (b) an agent record in the registry whose workload identity and configuration digest match the caller, (c) every permitted tool in the mandate present in the agent's registered manifest, and (d) for a root mandate, every permitted tool and limit within the signing principal's registered entitlement (a delegated mandate is bounded by its parent instead).
 2. A policy decision is a pure function of (mandate, agent record, invocation, limit counters, risk signals, policy version). It returns allow, deny or escalate plus rules_fired and policy_version. Model-derived signals are inputs, never the decision.
 3. Every state change (token issued, decision, approval, exchange, revocation, task closed) writes an evidence event, hash-chained within its correlation, BEFORE the change takes effect or the response is returned.
 4. A tool never receives the task token. Downstream calls use an RFC 8693 exchanged token with aud = that tool, scope = that action, exp measured in seconds.
