@@ -13,10 +13,13 @@
 # limitations under the License.
 """ASI08 Cascading failures: a fault or compromise propagates across agents.
 
-Control: revocation cascades down the delegation tree; a tree cannot overspend its root (R8, R11).
+Controls: revocation cascades down the delegation tree; a tree cannot overspend its root; a circuit
+breaker stops calls to a tool that is failing at a high rate (R8, R11; ADR 0013).
 """
 
 from __future__ import annotations
+
+import uuid
 
 import pytest
 
@@ -65,3 +68,19 @@ def test_a_tree_cannot_overspend_its_root(live: Live) -> None:
     )
     assert (status, body["error"]) == (403, "delegation-limits-exceed-parent")
     live.assert_evidenced(root, "delegation-limits-exceed-parent")
+
+
+def test_a_failing_tool_is_cut_off_by_the_circuit_breaker(live: Live) -> None:
+    """A tool that keeps failing would otherwise take every agent calling it down with it."""
+    flaky = f"ledger.flaky-{uuid.uuid4().hex[:6]}"
+    # Nothing listens on this port: every call to the tool fails at the network.
+    live.admin.register_tool(flaky, f"https://tools.mandatary.dev/{flaky}", "read", "http://tools:9/unreachable")
+    live.admin.set_entitlement(live.principal_sub, {"tools": sorted([*BOTH, flaky])})
+    agent = live.task("flaky-caller", [flaky], permitted_tools=[flaky], limits={"max_calls": 10})
+    for n in range(5):
+        status, body = agent.invoke(flaky, {"n": n})
+        assert (status, body["tool_status"]) == (502, "error")
+    status, body = agent.invoke(flaky, {"n": 5})
+    assert (status, body["decision"]["rules_fired"]) == (403, ["CORE-DENY-CIRCUIT-OPEN"])
+    assert "tool-error-rate" in body["decision"]["risk_signals"]["indicators"]
+    live.assert_evidenced(agent, "CORE-DENY-CIRCUIT-OPEN")

@@ -27,6 +27,7 @@ from joserfc import jwt
 
 from mandatary.canonical import digest_of
 from mandatary.config import Settings
+from mandatary.dpop import create_proof
 from mandatary.issuer import mint_tool_token
 from mandatary.keys import generate_key, public_jwk
 from mandatary.toolkit import ToolTokenRejected, ToolTokenVerifier
@@ -54,9 +55,20 @@ class Jwks:
         return {"keys": [{**public_jwk(k), "alg": "ES256", "use": "sig"} for k in self.keys]}
 
 
+URL = "http://tools.test/invoke/payments.initiate"
+SENDER = generate_key()
+
+
 def mint(key: Any, *, audience: str = AUDIENCE, action: str = "initiate", args: dict[str, Any] = ARGS) -> str:
     settings = Settings(issuer=ISSUER)
-    return mint_tool_token(key, settings, TASK, audience=audience, action=action, args_digest=_digest(args))[0]
+    return mint_tool_token(
+        key, settings, TASK, audience=audience, action=action, args_digest=_digest(args), jkt=SENDER.thumbprint()
+    )[0]
+
+
+def checked(check: ToolTokenVerifier, token: str, *, action: str, args: dict[str, Any]) -> dict[str, Any]:
+    """Present the token as the gateway does: with a DPoP proof from the key it is bound to."""
+    return check.verify(token, action=action, args=args, dpop=create_proof(SENDER, "POST", URL, token), url=URL)
 
 
 def _digest(args: dict[str, Any]) -> str:
@@ -71,11 +83,11 @@ def test_a_valid_token_is_accepted_once() -> None:
     gateway = generate_key()
     check = verifier(Jwks(gateway))
     token = mint(gateway)
-    claims = check.verify(token, action="initiate", args=ARGS)
+    claims = checked(check, token, action="initiate", args=ARGS)
     assert claims["aud"] == AUDIENCE and claims["scope"] == "initiate"
     assert claims["act"] == {"sub": ISSUER}
     with pytest.raises(ToolTokenRejected, match="replayed"):
-        check.verify(token, action="initiate", args=ARGS)
+        checked(check, token, action="initiate", args=ARGS)
 
 
 @pytest.mark.parametrize(
@@ -91,7 +103,7 @@ def test_a_valid_token_is_accepted_once() -> None:
 def test_tokens_for_anything_else_are_rejected(make: Any, action: str, args: dict[str, Any], reason: str) -> None:
     gateway = generate_key()
     with pytest.raises(ToolTokenRejected, match=reason):
-        verifier(Jwks(gateway)).verify(make(gateway), action=action, args=args)
+        checked(verifier(Jwks(gateway)), make(gateway), action=action, args=args)
 
 
 def test_an_expired_token_is_rejected() -> None:
@@ -104,13 +116,14 @@ def test_an_expired_token_is_rejected() -> None:
         "scope": "initiate",
         "act": {"sub": ISSUER},
         "args_digest": _digest(ARGS),
+        "cnf": {"jkt": SENDER.thumbprint()},
         "iat": now - 120,
         "exp": now - 60,
         "jti": "j1",
     }
     token = jwt.encode({"alg": "ES256", "kid": gateway.kid, "typ": "at+jwt"}, claims, gateway)
     with pytest.raises(ToolTokenRejected, match="expired"):
-        verifier(Jwks(gateway)).verify(token, action="initiate", args=ARGS)
+        checked(verifier(Jwks(gateway)), token, action="initiate", args=ARGS)
 
 
 def test_a_long_lived_token_is_rejected() -> None:
@@ -123,13 +136,14 @@ def test_a_long_lived_token_is_rejected() -> None:
         "scope": "initiate",
         "act": {"sub": ISSUER},
         "args_digest": _digest(ARGS),
+        "cnf": {"jkt": SENDER.thumbprint()},
         "iat": now,
         "exp": now + 3600,
         "jti": "j2",
     }
     token = jwt.encode({"alg": "ES256", "kid": gateway.kid, "typ": "at+jwt"}, claims, gateway)
     with pytest.raises(ToolTokenRejected, match="60 seconds"):
-        verifier(Jwks(gateway)).verify(token, action="initiate", args=ARGS)
+        checked(verifier(Jwks(gateway)), token, action="initiate", args=ARGS)
 
 
 def test_the_task_token_itself_is_never_accepted_by_a_tool() -> None:
@@ -148,19 +162,19 @@ def test_the_task_token_itself_is_never_accepted_by_a_tool() -> None:
     }
     task_token = jwt.encode({"alg": "ES256", "kid": gateway.kid, "typ": "at+jwt"}, task_claims, gateway)
     with pytest.raises(ToolTokenRejected):
-        verifier(Jwks(gateway)).verify(task_token, action="initiate", args=ARGS)
+        checked(verifier(Jwks(gateway)), task_token, action="initiate", args=ARGS)
 
 
 def test_a_rotated_gateway_key_is_picked_up_once_without_refetching_every_call() -> None:
     old, new = generate_key(), generate_key()
     jwks = Jwks(old)
     check = verifier(jwks)
-    check.verify(mint(old), action="initiate", args=ARGS)
-    check.verify(mint(old), action="initiate", args=ARGS)
+    checked(check, mint(old), action="initiate", args=ARGS)
+    checked(check, mint(old), action="initiate", args=ARGS)
     assert jwks.fetches == 1
     jwks.keys = [new]
-    check.verify(mint(new), action="initiate", args=ARGS)  # unknown kid: one refresh
+    checked(check, mint(new), action="initiate", args=ARGS)  # unknown kid: one refresh
     assert jwks.fetches == 2
     with pytest.raises(ToolTokenRejected):
-        check.verify(mint(generate_key()), action="initiate", args=ARGS)
+        checked(check, mint(generate_key()), action="initiate", args=ARGS)
     assert jwks.fetches <= 3  # refreshes for unknown keys are rate-limited

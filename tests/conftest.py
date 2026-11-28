@@ -71,7 +71,7 @@ def agent_record(agent_id: str = AGENT_ID, config: dict[str, Any] | None = None,
         "owner": "ap-team@example.ca",
         "purpose": "Reconcile vendor invoices against the ledger",
         "risk_tier": "E23:medium",
-        "lifecycle_state": "approved",
+        "lifecycle_state": "draft",
         "config": config or agent_config(),
         "workload_identity": {"type": "dev", "id": agent_id},
         "approval_policy_ref": "approval/default",
@@ -163,6 +163,10 @@ class World:
         """Run the approval timeout sweep once at the fake clock's time."""
         return int(self.gateway.app.state.gateway.sweep_expired_approvals())  # type: ignore[attr-defined]
 
+    def sweep_tasks(self) -> int:
+        """Run the task expiry sweep once at the fake clock's time."""
+        return int(self.gateway.app.state.gateway.sweep_expired_tasks())  # type: ignore[attr-defined]
+
     def new_agent(self, manifest: list[str] | None = None, name: str = "agent") -> AgentClient:
         """Enrol a fresh agent (unique id) and return its client, with no task started."""
         agent_id = f"spiffe://dev.mandatary/agent/{name}-{uuid.uuid4().hex[:8]}"
@@ -179,7 +183,18 @@ class World:
         return agent
 
     def enrol(self, **overrides: Any) -> dict[str, Any]:
-        return dict(self.admin.enrol_agent(agent_record(**overrides))["agent"])
+        """Enrol an agent as a draft and approve it, as the model risk function would."""
+        target = overrides.pop("lifecycle_state", "approved")
+        enrolled = dict(self.admin.enrol_agent(agent_record(**overrides))["agent"])
+        if target == "approved":
+            return dict(self.admin.approve_agent(enrolled["agent_id"], "model-risk@example.ca"))
+        assert target == "draft", target
+        return enrolled
+
+    def enrol_record(self, record: dict[str, Any]) -> dict[str, Any]:
+        """Enrol a full agent record as a draft, then approve it."""
+        enrolled = dict(self.admin.enrol_agent(record)["agent"])
+        return dict(self.admin.approve_agent(enrolled["agent_id"], "model-risk@example.ca"))
 
     def sign(self, mandate: dict[str, Any], key: ECKey | None = None) -> dict[str, Any]:
         return mandate_mod.sign(mandate, key or self.principal_key)
@@ -246,7 +261,7 @@ def world(tmp_path: Path) -> Iterator[World]:
         for hook in hooks:
             hook(request)
         response = tools_client.request(
-            request.method, request.url.path, content=request.content, headers=dict(request.headers)
+            request.method, str(request.url), content=request.content, headers=dict(request.headers)
         )
         return httpx.Response(response.status_code, content=response.content, headers=response.headers)
 

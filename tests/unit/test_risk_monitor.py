@@ -48,7 +48,7 @@ def test_a_burst_of_denials_escalates_the_next_tier_two_call(world: World) -> No
 
     assert status == 202
     assert body["decision"]["rules_fired"] == ["CORE-ESCALATE-ANOMALY"]
-    assert body["decision"]["risk_signals"] == {"anomaly": True, "indicators": ["deny-burst"]}
+    assert body["decision"]["risk_signals"] == {"anomaly": True, "indicators": ["deny-burst"], "circuit_open": False}
 
 
 def test_without_a_burst_the_same_call_is_allowed(world: World) -> None:
@@ -57,7 +57,7 @@ def test_without_a_burst_the_same_call_is_allowed(world: World) -> None:
     agent.invoke("invoices.lookup", {"invoice_id": "INV-1001"})
     status, body = agent.invoke("payments.initiate", {"invoice_id": "INV-1001", "amount_cad": "10.00"})
     assert status == 200
-    assert body["decision"]["risk_signals"] == {"anomaly": False, "indicators": []}
+    assert body["decision"]["risk_signals"] == {"anomaly": False, "indicators": [], "circuit_open": False}
 
 
 def test_a_call_rate_above_the_ceiling_escalates(world: World) -> None:
@@ -98,4 +98,4 @@ def test_risk_signals_are_recorded_in_every_decision(world: World) -> None:
     agent = world.task(name="agent", limits={"max_calls": 50})
     agent.invoke("invoices.lookup", {"invoice_id": "INV-1001"})
     decision = next(e for e in world.admin.evidence(agent.corr_id or "") if e["type"] == "decision")
-    assert decision["decision"]["risk_signals"] == {"anomaly": False, "indicators": []}
+    assert decision["decision"]["risk_signals"] == {"anomaly": False, "indicators": [], "circuit_open": False}

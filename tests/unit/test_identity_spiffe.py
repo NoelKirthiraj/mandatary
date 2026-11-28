@@ -37,7 +37,7 @@ from tests.idp import SpiffeTrustDomain
 def enrol_spiffe(world: World, spiffe_id: str | None = None) -> tuple[str, dict[str, Any]]:
     spiffe_id = spiffe_id or f"spiffe://example.org/ns/payments/sa/ap-agent-{uuid.uuid4().hex[:6]}"
     config = agent_config()
-    world.admin.enrol_agent(
+    world.enrol_record(
         agent_record(agent_id=spiffe_id, config=config, workload_identity={"type": "spiffe", "id": spiffe_id})
     )
     return spiffe_id, config
@@ -146,7 +146,7 @@ def test_jwt_svid_cannot_be_rebound_to_another_key(world: World) -> None:
 def test_adapter_for_an_agents_identity_type_must_be_enabled(world: World) -> None:
     agent_id = f"spiffe://dev.mandatary/agent/x-{uuid.uuid4().hex[:6]}"
     config = agent_config()
-    world.admin.enrol_agent(
+    world.enrol_record(
         agent_record(agent_id=agent_id, config=config, workload_identity={"type": "spiffe", "id": agent_id})
     )
     dev_style = world.agent(agent_id=agent_id, config=config)  # a dev SVID, but the record says spiffe

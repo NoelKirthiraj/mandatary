@@ -74,7 +74,7 @@ def test_e23_inventory_records_owner_rating_approval_lineage_and_monitoring(worl
     assert busy["risk_rating"] == "E23:medium"
     assert busy["lifecycle_state"] == "approved"
     assert busy["configuration"]["model"] == {"provider": "anthropic", "id": "claude-opus-5-5"}
-    assert busy["monitoring"]["tasks"] == {"total": 1, "active": 0, "closed": 1, "killed": 0}
+    assert busy["monitoring"]["tasks"] == {"total": 1, "active": 0, "closed": 1, "killed": 0, "expired": 0}
     assert busy["monitoring"]["decisions"] == {"allow": 1, "deny": 1, "escalate": 1}
     assert busy["monitoring"]["deny_rate_by_rule"] == {"AP-DENY-PAYMENT-BEFORE-LOOKUP": 1}
     assert busy["monitoring"]["approvals"] == {"approved": 0, "rejected": 1, "timeout": 0, "killed": 0}

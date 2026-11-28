@@ -40,7 +40,7 @@ def test_enrolment_computes_digest_and_records_lineage(world: World) -> None:
     schemas.validate("agent_record", stored)
     assert stored["config_digest"] == config_digest(agent_config())
     assert stored["lineage"][-1]["what"] == "enrolled"
-    assert [e["type"] for e in world.admin.evidence(response["corr_id"])] == ["enrol"]
+    assert [e["registry"]["change"] for e in world.admin.evidence(response["corr_id"])] == ["agent-enrolled"]
 
 
 def test_enrolment_rejects_a_digest_that_does_not_match(world: World) -> None:
@@ -88,12 +88,15 @@ def test_cli_verify_accepts_an_intact_export_and_rejects_a_tampered_one(
     events = world.admin.evidence(agent.corr_id)
     export = tmp_path / "events.json"
     export.write_text(json.dumps({"events": events}))
-    assert main(["verify", agent.corr_id, "--file", str(export)]) == 0
+    # A bare events file has no keys: the mandate's signature is reported unchecked, not passed.
+    assert main(["verify", agent.corr_id, "--file", str(export), "--skip-signatures"]) == 0
     assert "OK chain verifies: 6 events" in capsys.readouterr().out
+    assert main(["verify", agent.corr_id, "--file", str(export)]) == 1
+    assert "no trusted keys" in capsys.readouterr().out
 
     events[3]["decision"]["result"] = "allow-everything"
     export.write_text(json.dumps({"events": events}))
-    assert main(["verify", agent.corr_id, "--file", str(export)]) == 1
+    assert main(["verify", agent.corr_id, "--file", str(export), "--skip-signatures"]) == 1
     assert "FAIL" in capsys.readouterr().out
 
 

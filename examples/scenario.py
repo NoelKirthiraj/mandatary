@@ -141,12 +141,13 @@ class Scenario:
                 "owner": "ap-team@example.ca",
                 "purpose": "Look up vendor invoices",
                 "risk_tier": "E23:medium",
-                "lifecycle_state": "approved",
+                "lifecycle_state": "draft",
                 "config": config,
                 "workload_identity": {"type": "dev", "id": agent_id},
                 "approval_policy_ref": "approval/default",
             }
         )
+        self.admin.approve_agent(agent_id, "model-risk@example.ca")
         key = generate_key()
         digest = config_digest(config)
         return AgentClient(

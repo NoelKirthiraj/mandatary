@@ -69,6 +69,12 @@ class Settings(BaseSettings):
     risk_baseline_tasks: int = 3
     risk_rate_factor: float = 3.0
     risk_max_calls_per_minute: int = 30
+    # Circuit breaker on tool error rates (ASI08, ADR 0013): calls to a tool are denied while at
+    # least breaker_error_rate of its calls in the last breaker_window_seconds failed, once it
+    # has had breaker_min_calls calls in that window. See mandatary.monitor.
+    breaker_window_seconds: int = 300
+    breaker_min_calls: int = 5
+    breaker_error_rate: float = 0.5
     # SIEM forwarding: newline-delimited JSON to an HTTP ingestion endpoint. Off when unset.
     siem_url: str | None = None
     siem_token: str | None = None

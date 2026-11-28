@@ -30,7 +30,7 @@ from __future__ import annotations
 import time
 import uuid
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from decimal import Decimal
 from typing import Any
@@ -59,7 +59,7 @@ from mandatary.config import Settings
 from mandatary.db import AgentRow, ApprovalRow, ApproverRow, MandateRow, PrincipalKeyRow, TaskRow, ToolRow
 from mandatary.delegation import child_tasks, effective_counters, release_reservation, revoke_unused
 from mandatary.execution import Subject, action_record, aware, build_invocation, execute
-from mandatary.keys import import_key
+from mandatary.keys import generate_key, import_key
 from mandatary.monitor import risk_signals
 from mandatary.policy import Decision, Invocation, Policy, decide, effective_tier, parse_amount
 from mandatary.sealing import seal
@@ -82,6 +82,8 @@ class Signoff:
     tool_client: httpx.Client
     clock: Callable[[], datetime]
     tracer: Tracer | None = None
+    # The gateway's DPoP key for calling tools (ADR 0013); never the signing key.
+    tool_sender_key: ECKey = field(default_factory=generate_key)
 
     # Opening
 
@@ -100,6 +102,11 @@ class Signoff:
         tier = approval_policy.routing_tier(effective_tier(mandate, invocation))
         rule = approval_policy.for_tier(tier)
         now = self.clock()
+        # The approval cannot outlive the task: a mandate expires with its task (7.2; ADR 0013).
+        task = session.get(TaskRow, subject.corr_id)
+        deadline = now + timedelta(seconds=rule.timeout_seconds)
+        if task is not None:
+            deadline = min(deadline, aware(task.expires_at))
         row = ApprovalRow(
             approval_id=str(uuid.uuid4()),
             corr_id=subject.corr_id,
@@ -116,7 +123,7 @@ class Signoff:
             approval_policy_ref=approval_policy.ref,
             status="pending",
             created_at=now,
-            expires_at=now + timedelta(seconds=rule.timeout_seconds),
+            expires_at=deadline,
         )
         evidence.append(
             session,
@@ -200,11 +207,14 @@ class Signoff:
     def expire_if_due(self, session: Session, row: ApprovalRow) -> bool:
         if row.status != "pending" or aware(row.expires_at) > self.clock():
             return False
+        self._time_out(session, row)
+        return True
+
+    def _time_out(self, session: Session, row: ApprovalRow) -> None:
         payload = approval_payload(
             self._entry_for_signing(row), "timeout", TIMEOUT_APPROVER, int(time.time()), self.settings.issuer
         )
         self._resolve(session, row, "timeout", TIMEOUT_APPROVER, sign_approval(payload, self.signing_key))
-        return True
 
     def sweep(self, session: Session) -> int:
         due = session.scalars(
@@ -271,11 +281,13 @@ class Signoff:
         refusal: dict[str, Any] | None = None
         if task.state != "active":
             refusal = _check_refusal("task-not-active")
+        elif aware(task.expires_at) <= self.clock():
+            refusal = _check_refusal("task-expired")
         elif tool is None:
             refusal = _check_refusal("tool-not-registered")
         else:
             counters = effective_counters(session, task)
-            signals = risk_signals(session, self.settings, task, utc_now())
+            signals = risk_signals(session, self.settings, task, utc_now(), row.tool)
             recheck = decide(mandate.mandate, agent.record, invocation, counters, signals, self.policy)
             if recheck.result == "deny":
                 refusal = recheck.as_evidence()  # approval never overrides a deny
@@ -299,6 +311,7 @@ class Signoff:
             session,
             settings=self.settings,
             signing_key=self.signing_key,
+            sender_key=self.tool_sender_key,
             tool_client=self.tool_client,
             subject=subject,
             task=task,
@@ -333,6 +346,19 @@ class Signoff:
                 owner = session.get(TaskRow, corr_id)
                 owner_mandate = session.get(MandateRow, owner.mandate_id) if owner else None
                 if owner_mandate is None or owner_mandate.mandate["principal"]["sub"] != signer_sub:
+                    if owner is not None and owner_mandate is not None:
+                        # A verified signer aimed at a known task: the refusal is that task's evidence.
+                        evidence.append(
+                            session,
+                            owner.corr_id,
+                            "decision",
+                            owner.agent_id,
+                            principal_sub=owner_mandate.mandate["principal"]["sub"],
+                            mandate_id=owner.mandate_id,
+                            depth=owner.depth,
+                            decision=_check_refusal("principal-not-accountable"),
+                        )
+                        session.commit()
                     raise SignoffError(
                         403, "principal-not-accountable", "only the task's own principal may kill it this way"
                     )
@@ -408,6 +434,48 @@ class Signoff:
             else:
                 killed += self._cascade(session, child.corr_id)
         return killed
+
+    # Expiry
+
+    def expire_tasks(self, session: Session) -> int:
+        """End every active task whose token has expired (ADR 0013). Returns how many.
+
+        The gateway records the expiry, times out any approval still pending, returns the unused
+        reservation to the parent and seals the chain. Deepest first, so a child ends before
+        its parent; the lock order is task, then approvals.
+        """
+        now = self.clock()
+        due = (
+            session.execute(
+                select(TaskRow.corr_id)
+                .where(TaskRow.state == "active", TaskRow.expires_at <= now)
+                .order_by(TaskRow.depth.desc())
+            )
+            .scalars()
+            .all()
+        )
+        count = 0
+        for corr_id in due:
+            task = session.get(TaskRow, corr_id, with_for_update=True)
+            if task is None or task.state != "active" or aware(task.expires_at) > now:
+                continue
+            pending = session.scalars(
+                select(ApprovalRow)
+                .where(ApprovalRow.corr_id == corr_id, ApprovalRow.status == "pending")
+                .with_for_update()
+            ).all()
+            for row in pending:
+                self._time_out(session, row)
+            mandate = session.get(MandateRow, task.mandate_id)
+            assert mandate is not None
+            subject = Subject(corr_id, task.agent_id, mandate.mandate["principal"]["sub"], task.mandate_id, task.depth)
+            evidence.append(session, corr_id, "task_expired", task.agent_id, **subject.common())
+            task.state = "expired"
+            release_reservation(session, task)
+            seal(session, corr_id, "expired", self.signing_key, now)
+            session.commit()
+            count += 1
+        return count
 
     # Close
 

@@ -34,7 +34,8 @@ from sqlalchemy.orm import Session
 from mandatary import evidence
 from mandatary.canonical import digest_of
 from mandatary.config import Settings
-from mandatary.db import TaskRow, ToolRow
+from mandatary.db import TaskRow, ToolOutcomeRow, ToolRow
+from mandatary.dpop import create_proof
 from mandatary.issuer import mint_tool_token
 from mandatary.policy import Counters, Invocation, parse_amount
 from mandatary.telemetry import TRACER_NAME, task_span
@@ -113,6 +114,7 @@ def execute(
     *,
     settings: Settings,
     signing_key: ECKey,
+    sender_key: ECKey,
     tool_client: httpx.Client,
     subject: Subject,
     task: TaskRow,
@@ -135,6 +137,7 @@ def execute(
         audience=tool.audience,
         action=tool.action,
         args_digest=record["args_digest"],
+        jkt=str(sender_key.thumbprint()),
     )
     evidence.append(session, subject.corr_id, "token_exchanged", subject.agent_id, **subject.common(), action=record)
     session.commit()
@@ -145,7 +148,7 @@ def execute(
         subject.corr_id,
         {"mandatary.tool": tool.tool_id, "mandatary.tool.audience": tool.audience},
     ) as span:
-        status, payload = call_tool(tool_client, tool, tool_token, invocation.args)
+        status, payload = call_tool(tool_client, tool, tool_token, invocation.args, sender_key)
         span.set_attribute("mandatary.tool_status", status)
     # The outcome is recorded as a status and a digest of the response, never the response (ADR 0003).
     evidence.append(
@@ -157,17 +160,25 @@ def execute(
         action=record,
         result={"status": status, "digest": digest_of(payload)},
     )
+    # The circuit breaker reads outcomes from here (ADR 0013).
+    session.add(ToolOutcomeRow(tool_id=tool.tool_id, ok=status == "ok", at=datetime.now(UTC)))
     session.commit()
     return status, payload
 
 
-def call_tool(client: httpx.Client, tool: ToolRow, tool_token: str, args: dict[str, Any]) -> tuple[str, Any]:
-    """Call a tool with its exchanged token. The task token is not available here by design."""
+def call_tool(
+    client: httpx.Client, tool: ToolRow, tool_token: str, args: dict[str, Any], sender_key: ECKey
+) -> tuple[str, Any]:
+    """Call a tool with its exchanged token, proving possession of the key it is bound to.
+
+    The task token is not available here by design.
+    """
+    proof = create_proof(sender_key, "POST", tool.endpoint, tool_token)
     try:
         response = client.post(
             tool.endpoint,
             json={"action": tool.action, "args": args},
-            headers={"Authorization": f"Bearer {tool_token}"},
+            headers={"Authorization": f"DPoP {tool_token}", "DPoP": proof},
         )
     except httpx.HTTPError as exc:
         return "error", {"error": "tool-unreachable", "message": str(exc)}

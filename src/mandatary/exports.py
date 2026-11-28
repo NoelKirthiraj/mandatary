@@ -70,7 +70,15 @@ def _approvals_by_tier(session: Session, agent_id: str) -> dict[str, dict[str, A
     return out
 
 
-def _monitoring(session: Session, agent_id: str) -> dict[str, Any]:
+def _events_by_agent(session: Session) -> dict[str, list[dict[str, Any]]]:
+    """The evidence log read once, grouped by agent, so the inventory is linear in its size."""
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for event in session.scalars(select(EvidenceRow.event)):
+        grouped.setdefault(str(event.get("agent_id")), []).append(event)
+    return grouped
+
+
+def _monitoring(session: Session, agent_id: str, events: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     states = Counter(
         dict(
             session.execute(
@@ -87,9 +95,9 @@ def _monitoring(session: Session, agent_id: str) -> dict[str, Any]:
     approvals: Counter[str] = Counter()
     kills = 0
     last: str | None = None
-    for event in session.scalars(select(EvidenceRow.event)):
-        if event.get("agent_id") != agent_id:
-            continue
+    if events is None:
+        events = _events_by_agent(session).get(agent_id, [])
+    for event in events:
         last = max(last, event["ts"]) if last else event["ts"]
         if event["type"] == "decision":
             decisions[event["decision"]["result"]] += 1
@@ -105,6 +113,7 @@ def _monitoring(session: Session, agent_id: str) -> dict[str, Any]:
             "active": states.get("active", 0),
             "closed": states.get("closed", 0),
             "killed": states.get("killed", 0),
+            "expired": states.get("expired", 0),
         },
         "decisions": {k: decisions.get(k, 0) for k in ("allow", "deny", "escalate")},
         "deny_rate_by_rule": dict(sorted(denials.items())),
@@ -119,6 +128,7 @@ def _monitoring(session: Session, agent_id: str) -> dict[str, Any]:
 
 def e23_inventory(session: Session, settings: Settings, policy: Policy) -> dict[str, Any]:
     models = []
+    by_agent = _events_by_agent(session)
     for row in session.scalars(select(AgentRow).order_by(AgentRow.agent_id)):
         record = row.record
         config = record["config"]
@@ -142,7 +152,7 @@ def e23_inventory(session: Session, settings: Settings, policy: Policy) -> dict[
             },
             "workload_identity": record["workload_identity"],
             "lineage": record.get("lineage", []),
-            "monitoring": _monitoring(session, record["agent_id"]),
+            "monitoring": _monitoring(session, record["agent_id"], by_agent.get(record["agent_id"], [])),
         }
         models.append(model)
     return {

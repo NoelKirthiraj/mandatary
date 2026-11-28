@@ -195,12 +195,13 @@ def test_expired_approval_resolves_on_poll_even_without_a_sweep(world: World) ->
     assert agent.approval_status(approval_id)[1]["status"] == "timeout"
 
 
-def test_tier_four_uses_its_own_timeout(world: World) -> None:
+def test_tier_four_uses_its_own_timeout_capped_at_the_tasks_expiry(world: World) -> None:
+    """Tier 4 waits up to 3600 s, but never past the task's end (ADR 0013): here the 900 s token."""
     agent = start(world, impact_tier=4)
     status, body = agent.invoke("invoices.lookup", {"invoice_id": "INV-1001"})
     assert status == 202
     deadline = parse_time(body["expires_at"]) - world.clock.now()
-    assert 3599 <= deadline.total_seconds() <= 3600
+    assert 895 <= deadline.total_seconds() <= 900
 
 
 # Routing by tier

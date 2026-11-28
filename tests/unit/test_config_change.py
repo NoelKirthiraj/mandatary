@@ -103,10 +103,15 @@ def test_configuration_changes_and_approvals_are_evidenced(world: World) -> None
     assert agent.agent_id is not None
     change = world.admin.update_config(agent.agent_id, NEW_CONFIG, "model change")
     approval = world.admin.approve_agent(agent.agent_id, "model-risk@example.ca")
-    for corr_id in (change["corr_id"], approval["corr_id"]):
-        events = world.admin.evidence(corr_id)
-        assert [e["type"] for e in events] == ["enrol"]
-        assert events[0]["agent_id"] == agent.agent_id
+    assert change["corr_id"] == approval["corr_id"]  # one chain per agent: its lineage (ADR 0013)
+    events = world.admin.evidence(change["corr_id"])
+    assert [e["registry"]["change"] for e in events] == [
+        "agent-enrolled",
+        "agent-approved",
+        "agent-config-changed",
+        "agent-approved",
+    ]
+    assert {e["agent_id"] for e in events} == {agent.agent_id}
 
 
 def test_an_unchanged_configuration_is_not_a_change(world: World) -> None:

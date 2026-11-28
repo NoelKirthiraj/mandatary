@@ -216,5 +216,6 @@ def test_missing_dpop_proof_is_refused(world: World) -> None:
             "workload_credential": agent.workload_credential,
         },
     )
-    assert response.status_code == 401
+    # Refused by the issuer like any invalid proof, so the refusal is recorded (ADR 0013).
+    assert (response.status_code, response.json()["error"]) == (403, "dpop-proof-invalid")
     assert task_count(world) == 0

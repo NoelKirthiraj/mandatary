@@ -62,7 +62,7 @@ post /v1/principals "$(jq -nc --arg s "$PRINCIPAL_SUB" --arg i "$PRINCIPAL_IDP" 
     '{sub:$s, idp:$i, jwk:$k, entitlement:{tools:["invoices.lookup","payments.initiate"], limits:{max_spend_cad:25000}}}')" \
     201 "${ADMIN[@]}" | jq -c .
 
-step "3. Enrol the agent with its approved configuration"
+step "3. Enrol the agent as a draft, and have model risk approve its configuration"
 AGENT_JWK="$(cli dev keygen --out "${KEYS}/agent-${RUN_ID}.jwk")"
 CONFIG='{"system_prompt_digest":"sha256:0000000000000000000000000000000000000000000000000000000000000001",
   "model":{"provider":"mandatary-demo","id":"scripted"},
@@ -71,10 +71,12 @@ CONFIG_DIGEST="$(echo "$CONFIG" | cli config-digest -)"
 ENROLMENT="$(post /v1/agents "$(jq -nc --arg id "$AGENT_ID" --argjson c "$CONFIG" '{
     agent_id:$id, display_name:"Accounts payable reconciler (demo)", owner:"ap-team@example.ca",
     purpose:"Reconcile vendor invoices against the ledger", risk_tier:"E23:medium",
-    lifecycle_state:"approved", config:$c, workload_identity:{type:"dev", id:$id},
+    lifecycle_state:"draft", config:$c, workload_identity:{type:"dev", id:$id},
     approval_policy_ref:"approval/default"}')" 201 "${ADMIN[@]}")"
-echo "$ENROLMENT" | jq -c '{agent_id: .agent.agent_id, config_digest: .agent.config_digest, enrol_corr_id: .corr_id}'
+echo "$ENROLMENT" | jq -c '{agent_id: .agent.agent_id, state: .agent.lifecycle_state, config_digest: .agent.config_digest}'
 [[ "$(echo "$ENROLMENT" | jq -r .agent.config_digest)" == "$CONFIG_DIGEST" ]]
+post "/v1/agents/${AGENT_ID}/approve" '{"approved_by":"model-risk@example.ca"}' 200 "${ADMIN[@]}" \
+  | jq -c '{state: .lifecycle_state, approval, registry_corr_id: .corr_id}'
 
 step "4. Provision the agent's workload credential, and have the deployment pipeline attest its configuration"
 SVID="$(post /v1/dev/svid "$(jq -nc --arg id "$AGENT_ID" --argjson k "$AGENT_JWK" '{workload_id:$id, jwk:$k}')" \
@@ -163,9 +165,11 @@ CHILD_CONFIG="$(echo "$CONFIG" | jq -c '.tool_manifest = ["invoices.lookup"]')"
 CHILD_DIGEST="$(echo "$CHILD_CONFIG" | cli config-digest -)"
 post /v1/agents "$(jq -nc --arg id "$CHILD_ID" --argjson c "$CHILD_CONFIG" '{
     agent_id:$id, display_name:"Invoice lookup helper (demo)", owner:"ap-team@example.ca",
-    purpose:"Look up invoices for a parent task", risk_tier:"E23:low", lifecycle_state:"approved",
+    purpose:"Look up invoices for a parent task", risk_tier:"E23:low", lifecycle_state:"draft",
     config:$c, workload_identity:{type:"dev", id:$id}, approval_policy_ref:"approval/default"}')" 201 "${ADMIN[@]}" \
   | jq -c '{subagent: .agent.agent_id}'
+post "/v1/agents/${CHILD_ID}/approve" '{"approved_by":"model-risk@example.ca"}' 200 "${ADMIN[@]}" \
+  | jq -c '{subagent_state: .lifecycle_state}'
 CHILD_SVID="$(post /v1/dev/svid "$(jq -nc --arg id "$CHILD_ID" --argjson k "$CHILD_JWK" '{workload_id:$id, jwk:$k}')" \
   201 "${ADMIN[@]}" | jq -r .svid)"
 # The parent has 13,250 of 15,000 CAD and 3 of 10 calls used, so the child can be given at most

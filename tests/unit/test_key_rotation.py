@@ -76,7 +76,8 @@ def test_evidence_signed_before_a_rotation_still_verifies(world: World, tmp_path
 def test_a_tool_refuses_a_token_signed_with_a_retired_key(world: World, tmp_path: Path) -> None:
     agent = world.task(name="agent", limits={"max_calls": 10})
     agent.invoke("invoices.lookup", {"invoice_id": "INV-1001"})
-    old_token = world.tool_requests[-1].headers["authorization"].removeprefix("Bearer ")
+    sent = world.tool_requests[-1]
+    old_token = sent.headers["authorization"].removeprefix("DPoP ")
     after_gateway = rotated(world, tmp_path)
     verifier = ToolTokenVerifier(
         issuer=ISSUER,
@@ -84,7 +85,9 @@ def test_a_tool_refuses_a_token_signed_with_a_retired_key(world: World, tmp_path
         jwks_loader=lambda: dict(after_gateway.get("/.well-known/jwks.json").json()),
     )
     try:
-        verifier.verify(old_token, action="lookup", args={"invoice_id": "INV-1001"})
+        verifier.verify(
+            old_token, action="lookup", args={"invoice_id": "INV-1001"}, dpop=sent.headers["dpop"], url=str(sent.url)
+        )
     except ToolTokenRejected as exc:
         assert "signature" in str(exc)
     else:

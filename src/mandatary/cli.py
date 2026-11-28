@@ -29,7 +29,7 @@ import httpx2 as httpx
 
 from mandatary import mandate as mandate_mod
 from mandatary.attestation import sign_attestation
-from mandatary.audit import TrustedKeys, signed_events, verify_signatures
+from mandatary.audit import TrustedKeys, mandate_events, signed_events, verify_signatures
 from mandatary.client import ApproverClient, GatewayError
 from mandatary.dpop import create_proof
 from mandatary.evidence import verify_chain
@@ -104,7 +104,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
         print(f"FAIL events belong to {events[0].get('corr_id')}, not {args.corr_id}")
         return 1
     report = verify_chain(events)
-    signed = signed_events(events)
+    signed = signed_events(events) + mandate_events(events)
     if signed and keys is not None and not args.skip_signatures:
         report.problems.extend(verify_signatures(events, keys))
     elif signed and not args.skip_signatures:

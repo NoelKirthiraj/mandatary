@@ -11,10 +11,11 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""DPoP proofs (RFC 9449): the sender constraint on task tokens.
+"""DPoP proofs (RFC 9449): the sender constraint on task tokens and tool tokens.
 
-Milestone 1 checks signature, ``typ``, ``htm``, ``htu``, ``iat`` freshness and ``ath``.
-A ``jti`` replay cache arrives with milestone 4.
+A proof is checked for signature, ``typ``, ``htm``, ``htu``, ``iat`` freshness and ``ath``. The
+gateway keeps a ``jti`` replay cache for task-token proofs (milestone 4); a tool token is
+single-use, so the tool's token replay cache covers its proofs (ADR 0013).
 """
 
 from __future__ import annotations
@@ -59,7 +60,9 @@ def proof_jti(proof: str) -> str:
     return str(claims["jti"])
 
 
-def verify_proof(proof: str, method: str, url: str, max_age: int, access_token: str | None = None) -> str:
+def verify_proof(
+    proof: str, method: str, url: str, max_age: int, access_token: str | None = None, now: float | None = None
+) -> str:
     """Verify a DPoP proof and return the thumbprint of its key."""
     try:
         header = jws.extract_compact(proof.encode("ascii")).protected
@@ -78,7 +81,7 @@ def verify_proof(proof: str, method: str, url: str, max_age: int, access_token: 
     if claims.get("htm") != method.upper() or claims.get("htu") != url:
         raise DPoPError("DPoP proof is for a different method or URL")
     iat = claims.get("iat")
-    if not isinstance(iat, int) or abs(time.time() - iat) > max_age:
+    if not isinstance(iat, int) or abs((time.time() if now is None else now) - iat) > max_age:
         raise DPoPError("DPoP proof is stale or from the future")
     if not isinstance(claims.get("jti"), str):
         raise DPoPError("DPoP proof has no jti")

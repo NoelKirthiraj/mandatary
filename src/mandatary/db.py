@@ -27,6 +27,7 @@ from sqlalchemy import (
     Engine,
     ForeignKey,
     Identity,
+    Index,
     Integer,
     String,
     UniqueConstraint,
@@ -70,6 +71,20 @@ class ToolRow(Base):
     state_changing: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
     spend_arg: Mapped[str | None] = mapped_column(String(128), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class ToolOutcomeRow(Base):
+    """Each tool call's outcome, for the circuit breaker on tool error rates (ADR 0013).
+
+    Operational state, not evidence: the evidence of each outcome is its ``tool_result`` event.
+    """
+
+    __tablename__ = "tool_outcomes"
+    __table_args__ = (Index("ix_tool_outcomes_tool_at", "tool_id", "at"),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    tool_id: Mapped[str] = mapped_column(String(256))
+    ok: Mapped[bool] = mapped_column(Boolean)
+    at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
 
 class PrincipalRow(Base):

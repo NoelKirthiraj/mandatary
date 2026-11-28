@@ -70,6 +70,7 @@ def keys_file(world: World, tmp_path: Path) -> Path:
     auth = {"Authorization": f"Bearer {world.admin.admin_token}"}
     document = {
         "approvers": world.gateway.get("/v1/approvers", headers=auth).json()["approvers"],
+        "principals": world.gateway.get("/v1/principals", headers=auth).json()["principals"],
         "jwks": world.gateway.get("/.well-known/jwks.json").json(),
     }
     path = tmp_path / "keys.json"
@@ -102,7 +103,8 @@ def test_intact_signatures_verify(
 ) -> None:
     _, events = signed_task
     assert verify(events, tmp_path, keys_file(world, tmp_path)) == 0
-    assert "3 signatures verified against trusted keys" in capsys.readouterr().out
+    # Three approval signatures and the principal's signature on the mandate (ADR 0013).
+    assert "4 signatures verified against trusted keys" in capsys.readouterr().out
 
 
 def test_signatures_are_required_unless_explicitly_skipped(

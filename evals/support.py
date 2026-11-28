@@ -118,12 +118,13 @@ class Live:
                 "owner": "evaluation@example.ca",
                 "purpose": "Threat scenario and conformance evaluation",
                 "risk_tier": risk_tier,
-                "lifecycle_state": "approved",
+                "lifecycle_state": "draft",
                 "config": config,
                 "workload_identity": {"type": "dev", "id": agent_id},
                 "approval_policy_ref": "approval/default",
             }
         )
+        self.admin.approve_agent(agent_id, "model-risk@example.ca")
         key = generate_key()
         return AgentClient(
             self.url,

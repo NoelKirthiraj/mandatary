@@ -304,6 +304,8 @@ def _context(
     risk: dict[str, Any] = {}
     if isinstance(risk_signals.get("anomaly"), bool):
         risk["anomaly"] = risk_signals["anomaly"]
+    if isinstance(risk_signals.get("circuit_open"), bool):
+        risk["circuit_open"] = risk_signals["circuit_open"]
     return {
         "mandate": {
             "mandate_id": mandate["mandate_id"],

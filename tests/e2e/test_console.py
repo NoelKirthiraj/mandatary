@@ -94,12 +94,13 @@ def escalated_payment(admin: AdminClient) -> tuple[AgentClient, str]:
             "owner": "qa@example.ca",
             "purpose": "Console end-to-end test",
             "risk_tier": "E23:medium",
-            "lifecycle_state": "approved",
+            "lifecycle_state": "draft",
             "config": config,
             "workload_identity": {"type": "dev", "id": agent_id},
             "approval_policy_ref": "approval/default",
         }
     )
+    admin.approve_agent(agent_id, "model-risk@example.ca")
     principal_key, agent_key = generate_key(), generate_key()
     sub = f"controller-{uuid.uuid4().hex[:6]}@example.ca"
     admin.register_principal(

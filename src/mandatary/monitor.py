@@ -23,6 +23,13 @@ they never decide on their own (invariant 2).
   baseline, its average calls per task over its last ``risk_baseline_tasks`` finished tasks; or, before
   the agent has that history, exceed ``risk_max_calls_per_minute``.
 
+A third, tool-wide indicator is the circuit breaker on tool error rates (ASI08; ADR 0013):
+
+- ``tool-error-rate``: of the calls to the tool being invoked, from any agent, in the last
+  ``breaker_window_seconds``, at least ``breaker_min_calls`` were made and at least
+  ``breaker_error_rate`` of them failed. It sets ``circuit_open``, which the core policy denies
+  on (CORE-DENY-CIRCUIT-OPEN), and does not set ``anomaly``.
+
 These are deliberately simple and explainable. They are not statistical anomaly detection.
 """
 
@@ -36,10 +43,23 @@ from sqlalchemy.orm import Session
 
 from mandatary.canonical import parse_time
 from mandatary.config import Settings
-from mandatary.db import EvidenceRow, TaskRow
+from mandatary.db import EvidenceRow, TaskRow, ToolOutcomeRow
 
 
-def risk_signals(session: Session, settings: Settings, task: TaskRow, now: datetime) -> dict[str, Any]:
+def circuit_open(session: Session, settings: Settings, tool_id: str, now: datetime) -> bool:
+    """Whether the breaker on ``tool_id`` is open: too many of its recent calls failed."""
+    since = now - timedelta(seconds=settings.breaker_window_seconds)
+    outcomes = list(
+        session.scalars(select(ToolOutcomeRow.ok).where(ToolOutcomeRow.tool_id == tool_id, ToolOutcomeRow.at > since))
+    )
+    if len(outcomes) < settings.breaker_min_calls:
+        return False
+    return outcomes.count(False) / len(outcomes) >= settings.breaker_error_rate
+
+
+def risk_signals(
+    session: Session, settings: Settings, task: TaskRow, now: datetime, tool: str | None = None
+) -> dict[str, Any]:
     events = [
         row.event
         for row in session.scalars(
@@ -73,4 +93,10 @@ def risk_signals(session: Session, settings: Settings, task: TaskRow, now: datet
     elif rate > settings.risk_max_calls_per_minute:
         indicators.append("call-rate")
 
-    return {"anomaly": bool(indicators), "indicators": indicators}
+    signals: dict[str, Any] = {"anomaly": bool(indicators), "indicators": indicators}
+    if tool is not None:
+        tripped = circuit_open(session, settings, tool, now)
+        signals["circuit_open"] = tripped
+        if tripped:
+            indicators.append("tool-error-rate")
+    return signals

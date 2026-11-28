@@ -54,7 +54,7 @@ def test_permitted_call_reaches_tool_with_exchanged_token_only(world: World) -> 
     assert agent.task_token.encode() not in request.content
     assert all(agent.task_token not in value for value in request.headers.values())
 
-    tool_token = request.headers["authorization"].removeprefix("Bearer ")
+    tool_token = request.headers["authorization"].removeprefix("DPoP ")
     claims = jwt.decode(tool_token, world.gateway.app.state.gateway.signing_key).claims  # type: ignore[attr-defined]
     schemas.validate("tool_token", claims)
     assert claims["aud"] == "https://tools.mandatary.dev/invoices"

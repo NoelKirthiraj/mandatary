@@ -16,7 +16,11 @@
 A tool behind Mandatary checks each request's token against the gateway's published JWKS with
 :class:`ToolTokenVerifier`. It accepts a token only if the gateway signed it, it names this tool
 (audience) and this action (scope), it is for exactly these arguments, it lives at most
-60 seconds, and it has not been presented before.
+60 seconds, it has not been presented before, and the request carries a DPoP proof for this
+method and URL from the key the token is bound to (``cnf.jkt``, ADR 0013).
+
+Pass the URL the gateway calls, which is the endpoint registered for the tool. Behind a proxy
+that rewrites the host, pass the registered endpoint rather than the URL the tool sees.
 """
 
 from __future__ import annotations
@@ -34,8 +38,10 @@ from joserfc.jwt import JWTClaimsRegistry
 
 from mandatary import schemas
 from mandatary.canonical import digest_of
+from mandatary.dpop import DPoPError, verify_proof
 
 MAX_TOOL_TOKEN_LIFETIME = 60
+DPOP_MAX_AGE = 60
 CLOCK_SKEW = 30
 
 
@@ -89,7 +95,17 @@ class ToolTokenVerifier:
                 self._keys = KeySet.import_key_set(self._load())  # type: ignore[arg-type]
             return self._keys
 
-    def verify(self, token: str, *, action: str, args: dict[str, Any]) -> dict[str, Any]:
+    def verify(
+        self,
+        token: str,
+        *,
+        action: str,
+        args: dict[str, Any],
+        dpop: str | None,
+        url: str,
+        method: str = "POST",
+        now: float | None = None,
+    ) -> dict[str, Any]:
         try:
             kid = jws.extract_compact(token.encode("ascii")).protected.get("kid")
         except (JoseError, ValueError, UnicodeError) as exc:
@@ -123,6 +139,14 @@ class ToolTokenVerifier:
             raise ToolTokenRejected("the token lives longer than 60 seconds")
         if claims.get("args_digest") != digest_of(args):
             raise ToolTokenRejected("the arguments differ from those the gateway authorized")
+        if not dpop:
+            raise ToolTokenRejected("DPoP: the request carries no proof of possession")
+        try:
+            jkt = verify_proof(dpop, method, url, DPOP_MAX_AGE, access_token=token, now=now)
+        except DPoPError as exc:
+            raise ToolTokenRejected(f"DPoP: {exc}") from exc
+        if jkt != claims["cnf"]["jkt"]:
+            raise ToolTokenRejected("the DPoP proof is not from the key the token is bound to")
         with self._lock:
             now = int(time.time())
             self._seen = {jti: exp for jti, exp in self._seen.items() if exp + CLOCK_SKEW >= now}
@@ -133,9 +157,18 @@ class ToolTokenVerifier:
 
 
 def verify_tool_token(
-    token: str, jwks: dict[str, Any], *, issuer: str, audience: str, action: str, args: dict[str, Any]
+    token: str,
+    jwks: dict[str, Any],
+    *,
+    issuer: str,
+    audience: str,
+    action: str,
+    args: dict[str, Any],
+    dpop: str | None,
+    url: str,
+    method: str = "POST",
 ) -> dict[str, Any]:
     """One-off check against a JWKS document, without replay protection. Prefer ToolTokenVerifier."""
     return ToolTokenVerifier(issuer=issuer, audience=audience, jwks_loader=lambda: jwks).verify(
-        token, action=action, args=args
+        token, action=action, args=args, dpop=dpop, url=url, method=method
     )

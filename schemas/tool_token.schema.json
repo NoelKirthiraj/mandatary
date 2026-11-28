@@ -3,7 +3,7 @@
   "$id": "https://mandatary.ca/schemas/tool_token.schema.json",
   "title": "ToolTokenClaims",
   "type": "object",
-  "required": ["iss", "sub", "client_id", "aud", "scope", "act", "mandate_id", "corr_id", "iat", "exp", "jti"],
+  "required": ["iss", "sub", "client_id", "aud", "scope", "act", "mandate_id", "corr_id", "cnf", "iat", "exp", "jti"],
   "properties": {
     "iss": {"type": "string", "format": "uri"},
     "sub": {"type": "string"},
@@ -14,6 +14,7 @@
     "mandate_id": {"type": "string", "format": "uuid"},
     "corr_id": {"type": "string", "format": "uuid"},
     "args_digest": {"type": "string", "pattern": "^sha256:[a-f0-9]{64}$"},
+    "cnf": {"type": "object", "required": ["jkt"], "properties": {"jkt": {"type": "string", "description": "Thumbprint of the gateway's tool-sender DPoP key (ADR 0013)"}}, "additionalProperties": false},
     "iat": {"type": "integer"},
     "exp": {"type": "integer", "description": "iat plus at most 60 seconds"},
     "jti": {"type": "string"}

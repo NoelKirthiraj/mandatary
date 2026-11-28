@@ -36,7 +36,7 @@ from tests.idp import EntraTenant, OktaAuthServer
 def enrol(world: World, identity_type: str, identity_id: str) -> tuple[str, dict[str, Any]]:
     agent_id = f"spiffe://dev.mandatary/agent/{identity_type}-{uuid.uuid4().hex[:6]}"
     config = agent_config()
-    world.admin.enrol_agent(
+    world.enrol_record(
         agent_record(agent_id=agent_id, config=config, workload_identity={"type": identity_type, "id": identity_id})
     )
     return agent_id, config

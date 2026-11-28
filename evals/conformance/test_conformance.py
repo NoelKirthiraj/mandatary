@@ -190,7 +190,7 @@ def test_row9_risk_indicators_raise_the_tier(live: Live) -> None:
     agent.invoke("invoices.lookup", {"invoice_id": "INV-1"})
     status, body = agent.invoke("payments.initiate", {"invoice_id": "INV-1", "amount_cad": "10.00"})
     assert status == 202
-    assert body["decision"]["risk_signals"] == {"anomaly": True, "indicators": ["deny-burst"]}
+    assert body["decision"]["risk_signals"] == {"anomaly": True, "indicators": ["deny-burst"], "circuit_open": False}
 
 
 @pytest.mark.conformance(row=10)

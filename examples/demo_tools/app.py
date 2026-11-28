@@ -25,7 +25,7 @@ from collections.abc import Callable
 from typing import Annotated, Any
 
 import httpx2 as httpx
-from fastapi import FastAPI, Header, HTTPException
+from fastapi import FastAPI, Header, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from mandatary.toolkit import ToolTokenRejected, ToolTokenVerifier
@@ -95,15 +95,22 @@ def build_app(
     app.state.received = received
 
     @app.post("/invoke/{tool_id}")
-    def invoke(tool_id: str, call: ToolCall, authorization: Annotated[str | None, Header()] = None) -> dict[str, Any]:
+    def invoke(
+        tool_id: str,
+        call: ToolCall,
+        request: Request,
+        authorization: Annotated[str | None, Header()] = None,
+        dpop: Annotated[str | None, Header()] = None,
+    ) -> dict[str, Any]:
         if tool_id not in tools:
             raise HTTPException(404, "unknown tool")
-        audience, action = tools[tool_id]
         scheme, _, token = (authorization or "").partition(" ")
-        if scheme != "Bearer" or not token:
-            raise HTTPException(401, "tool token required")
+        if scheme != "DPoP" or not token:
+            raise HTTPException(401, "a DPoP-bound tool token is required")
         try:
-            claims = verifiers[tool_id].verify(token, action=call.action, args=call.args)
+            claims = verifiers[tool_id].verify(
+                token, action=call.action, args=call.args, dpop=dpop, method="POST", url=str(request.url)
+            )
         except ToolTokenRejected as exc:
             raise HTTPException(401, f"tool token rejected: {exc}") from exc
         received.append({"tool": tool_id, "authorization": authorization, "claims": claims})

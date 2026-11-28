@@ -102,12 +102,13 @@ def obtain_token(
             "owner": "qa@example.ca",
             "purpose": "Identity federation integration test",
             "risk_tier": "E23:low",
-            "lifecycle_state": "approved",
+            "lifecycle_state": "draft",
             "config": CONFIG,
             "workload_identity": identity,
             "approval_policy_ref": "approval/default",
         }
     )
+    admin.approve_agent(agent_id, "model-risk@example.ca")
     agent = AgentClient(
         URL,
         key,

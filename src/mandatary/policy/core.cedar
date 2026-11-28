@@ -50,6 +50,12 @@ when {
 forbid (principal, action == Action::"invoke", resource)
 when { context.invocation.spends && !context.invocation.amount_valid };
 
+// Circuit breaker: a tool failing at a high rate receives no calls until it recovers (ASI08).
+
+@id("CORE-DENY-CIRCUIT-OPEN")
+forbid (principal, action == Action::"invoke", resource)
+when { context.risk has circuit_open && context.risk.circuit_open };
+
 // Argument rules from the mandate.
 
 @id("CORE-DENY-ARGUMENT-RULE")

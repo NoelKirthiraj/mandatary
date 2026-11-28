@@ -61,6 +61,8 @@ type Context = {
   // Risk signals. Model-derived signals arrive here as inputs; only policies decide.
   risk: {
     anomaly?: Bool,
+    // The circuit breaker on the invoked tool's error rate is open (ADR 0013).
+    circuit_open?: Bool,
   },
 };
 

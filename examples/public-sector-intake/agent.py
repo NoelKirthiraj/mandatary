@@ -109,12 +109,13 @@ class Intake:
                 "owner": "benefit-program@example.gc.ca",
                 "purpose": "Assess benefit applications and propose decisions",
                 "risk_tier": self.risk_tier,
-                "lifecycle_state": "approved",
+                "lifecycle_state": "draft",
                 "config": config,
                 "workload_identity": {"type": "dev", "id": self.agent_id},
                 "approval_policy_ref": "approval/default",
             }
         )
+        self.admin.approve_agent(self.agent_id, "model-risk@example.ca")
         key = generate_key()
         digest = config_digest(config)
         self.agent = AgentClient(

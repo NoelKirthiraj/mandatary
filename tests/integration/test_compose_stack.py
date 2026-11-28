@@ -94,12 +94,13 @@ def start_task(admin: AdminClient, permitted: list[str], limits: dict[str, Any] 
             "owner": "qa@example.ca",
             "purpose": "Integration testing",
             "risk_tier": "E23:low",
-            "lifecycle_state": "approved",
+            "lifecycle_state": "draft",
             "config": config,
             "workload_identity": {"type": "dev", "id": agent_id},
             "approval_policy_ref": "approval/default",
         }
     )
+    admin.approve_agent(agent_id, "model-risk@example.ca")
     key, principal_key = generate_key(), generate_key()
     sub = f"principal-{uuid.uuid4().hex[:6]}@example.ca"
     admin.register_principal(

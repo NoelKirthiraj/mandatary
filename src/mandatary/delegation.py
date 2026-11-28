@@ -169,6 +169,8 @@ def delegate(
         principal_sub=subject.principal_sub,
         mandate_id=signed["mandate_id"],
         depth=parent_task.depth + 1,
+        mandate=signed,
+        mandate_hash=mandate_mod.mandate_hash(signed),
     )
     session.add(
         DelegationRow(

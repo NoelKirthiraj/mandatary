@@ -107,6 +107,7 @@ def test_each_descendant_chain_records_a_gateway_signed_cascade(world: World, tm
         json.dumps(
             {
                 "approvers": world.gateway.get("/v1/approvers", headers=auth).json()["approvers"],
+                "principals": world.gateway.get("/v1/principals", headers=auth).json()["principals"],
                 "jwks": world.gateway.get("/.well-known/jwks.json").json(),
             }
         )

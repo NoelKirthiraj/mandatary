@@ -16,5 +16,6 @@ Each record documents one deviation from, or interpretation of, [the whitepaper]
 | [0010](0010-itsp-10-033-identifiers-from-the-framework-appendix.md) | ITSP.10.033 identifiers taken from the framework's Appendix B | accepted, milestone 8 |
 | [0011](0011-principal-entitlements-and-oversight-measures.md) | Principal entitlements and per-tier oversight measures | accepted, milestone 8 |
 | [0012](0012-known-limitations-of-v0-1-0.md) | Known departures from the whitepaper in v0.1.0 | accepted, milestone 8 |
+| [0013](0013-review-fixes-before-v0-1-0.md) | Fixes from the pre-release review of v0.1.0 | accepted, milestone 8 |
 
 To add a record, copy the structure of the latest one, take the next number, set `Status:` on the third line, and add a row here. `tests/unit/test_release.py` checks that the numbers have no gaps and that this index lists every record with its title and status.

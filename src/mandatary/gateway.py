@@ -81,6 +81,7 @@ from mandatary.registry import (
     RegistryError,
     approve_agent,
     enrol_agent,
+    register_approver,
     register_attester,
     register_principal_key,
     register_tool,
@@ -107,6 +108,11 @@ class GatewayState:
     tracer: Tracer
     siem_client: httpx.Client
 
+    @property
+    def tool_sender_key(self) -> ECKey:
+        """The DPoP key tool tokens are bound to; generated per process, never persisted (ADR 0013)."""
+        return self.signoff.tool_sender_key
+
     def forward_evidence_once(self) -> int:
         """Send one batch of unforwarded evidence to the SIEM. Returns how many were accepted."""
         with self.sessions() as session:
@@ -125,6 +131,11 @@ class GatewayState:
         with self.sessions() as session:
             replay.purge(session, utc_now())
             return self.signoff.sweep(session)
+
+    def sweep_expired_tasks(self) -> int:
+        """End every active task whose token has expired, and seal it (ADR 0013). Returns how many."""
+        with self.sessions() as session:
+            return self.signoff.expire_tasks(session)
 
 
 def _error(status: int, rule: str, message: str, corr_id: str | None = None) -> HTTPException:
@@ -314,8 +325,9 @@ def create_app(
             while not stop.wait(settings.approval_sweep_seconds):
                 try:
                     state.sweep_expired_approvals()
+                    state.sweep_expired_tasks()
                 except Exception:  # keep sweeping; the next pass retries
-                    logger.exception("approval sweep failed")
+                    logger.exception("approval and task expiry sweep failed")
 
         def forward_forever() -> None:
             while not stop.wait(settings.siem_interval_seconds):
@@ -403,7 +415,7 @@ def create_app(
         return dict(row.record)
 
     @app.post("/v1/tools", status_code=201)
-    def post_tool(body: ToolRegistration, session: DB, _: Admin) -> dict[str, Any]:
+    def post_tool(body: ToolRegistration, session: DB, actor: Admin) -> dict[str, Any]:
         try:
             register_tool(
                 session,
@@ -414,23 +426,33 @@ def create_app(
                 impact_tier=body.impact_tier,
                 state_changing=body.state_changing,
                 spend_arg=body.spend_arg,
+                actor=actor,
+                gateway=settings.issuer,
             )
         except RegistryError as exc:
             raise _error(exc.status, exc.rule, str(exc)) from exc
         return body.model_dump()
 
     @app.post("/v1/principals", status_code=201)
-    def post_principal(body: PrincipalRegistration, session: DB, _: Admin) -> dict[str, Any]:
+    def post_principal(body: PrincipalRegistration, session: DB, actor: Admin) -> dict[str, Any]:
         try:
-            kid = register_principal_key(session, body.sub, body.idp, body.jwk, body.entitlement.stored())
+            kid = register_principal_key(
+                session,
+                body.sub,
+                body.idp,
+                body.jwk,
+                body.entitlement.stored(),
+                actor=actor,
+                gateway=settings.issuer,
+            )
         except RegistryError as exc:
             raise _error(exc.status, exc.rule, str(exc)) from exc
         return {"kid": kid, "sub": body.sub, "idp": body.idp, "entitlement": body.entitlement.stored()}
 
     @app.put("/v1/principals/{sub}/entitlement")
-    def put_entitlement(sub: str, body: Entitlement, session: DB, _: Admin) -> dict[str, Any]:
+    def put_entitlement(sub: str, body: Entitlement, session: DB, actor: Admin) -> dict[str, Any]:
         try:
-            return set_entitlement(session, sub, body.stored())
+            return set_entitlement(session, sub, body.stored(), actor=actor, gateway=settings.issuer)
         except RegistryError as exc:
             raise _error(exc.status, exc.rule, str(exc)) from exc
 
@@ -448,9 +470,9 @@ def create_app(
         }
 
     @app.post("/v1/attesters", status_code=201)
-    def post_attester(body: AttesterRegistration, session: DB, _: Admin) -> dict[str, Any]:
+    def post_attester(body: AttesterRegistration, session: DB, actor: Admin) -> dict[str, Any]:
         try:
-            kid = register_attester(session, body.name, body.jwk)
+            kid = register_attester(session, body.name, body.jwk, actor=actor, gateway=settings.issuer)
         except RegistryError as exc:
             raise _error(exc.status, exc.rule, str(exc)) from exc
         return {"kid": kid, "name": body.name}
@@ -478,8 +500,7 @@ def create_app(
 
     @app.post("/v1/tasks", status_code=201)
     def post_task(body: TaskRequest, session: DB, dpop: Annotated[str | None, Header()] = None) -> dict[str, Any]:
-        if not dpop:
-            raise _error(401, "dpop-proof-invalid", "DPoP header required")
+        # A missing proof is refused by the issuer like any invalid one, so it is recorded (ADR 0013).
         corr_id = str(uuid.uuid4())
         parent_mandate = body.mandate.get("parent_mandate_id") if isinstance(body.mandate, dict) else None
         delegation = session.get(DelegationRow, body.mandate.get("mandate_id")) if parent_mandate else None
@@ -498,7 +519,7 @@ def create_app(
                     state.signing_key,
                     mandate=body.mandate,
                     workload_credential=body.workload_credential,
-                    dpop_proof=dpop,
+                    dpop_proof=dpop or "",
                     config_digest=body.config_digest,
                     request_url=url_for("/v1/tasks"),
                     approval_policies=state.policy.approval_policies.keys(),
@@ -590,7 +611,7 @@ def create_app(
         invocation = build_invocation(body.tool, tool, body.args)
         record = action_record(body.tool, body.args)
         counters = effective_counters(session, task)  # own use plus what is reserved for subagents
-        signals = risk_signals(session, settings, task, utc_now())
+        signals = risk_signals(session, settings, task, utc_now(), body.tool)
         decision = decide(mandate_row.mandate, agent.record, invocation, counters, signals, state.policy)
         # Evidence before effect (invariant 3): the call and its decision are recorded before the
         # tool is contacted, the call is suspended, or the agent hears the outcome.
@@ -623,6 +644,7 @@ def create_app(
             session,
             settings=settings,
             signing_key=state.signing_key,
+            sender_key=state.tool_sender_key,
             tool_client=state.tool_client,
             subject=subject,
             task=task,
@@ -726,15 +748,15 @@ def create_app(
         dpop: Annotated[str | None, Header()] = None,
     ) -> dict[str, Any]:
         """The agent polls a suspended call. Its own task's approvals only."""
-        claims, _, _ = authenticate_agent(
+        claims, _, refuse = authenticate_agent(
             session, authorization, dpop, "GET", f"/v1/invoke/{approval_id}", active=False
         )
         try:
             row = state.signoff.lock(session, approval_id)
         except SignoffError as exc:
-            raise _error(exc.status, exc.rule, str(exc)) from exc
+            raise refuse(exc.status, exc.rule, str(exc)) from exc
         if row.corr_id != claims["corr_id"]:
-            raise _error(404, "approval-unknown", approval_id)
+            raise refuse(404, "approval-unknown", approval_id)
         session.commit()
         return state.signoff.outcome(row)
 
@@ -752,27 +774,19 @@ def create_app(
         return approver
 
     @app.post("/v1/approvers", status_code=201)
-    def post_approver(body: ApproverRegistration, session: DB, _: Admin) -> dict[str, Any]:
-        if "d" in body.jwk:
-            raise _error(422, "approver-key-invalid", "submit the public key only")
+    def post_approver(body: ApproverRegistration, session: DB, actor: Admin) -> dict[str, Any]:
         try:
-            key = import_key(body.jwk)
-        except ValueError as exc:
-            raise _error(422, "approver-key-invalid", str(exc)) from exc
-        kid = str(key.kid)
-        if session.get(ApproverRow, kid) is not None:
-            raise _error(409, "approver-exists", f"key {kid} is already registered")
-        session.add(
-            ApproverRow(
-                kid=kid,
-                sub=body.sub,
-                display_name=body.display_name,
-                max_tier=body.max_tier,
-                jwk=public_jwk(key),
-                created_at=utc_now(),
+            kid = register_approver(
+                session,
+                body.sub,
+                body.display_name,
+                body.max_tier,
+                body.jwk,
+                actor=actor,
+                gateway=settings.issuer,
             )
-        )
-        session.commit()
+        except RegistryError as exc:
+            raise _error(exc.status, exc.rule, str(exc)) from exc
         return {"kid": kid, "sub": body.sub, "max_tier": body.max_tier}
 
     @app.get("/v1/approvers")
@@ -841,11 +855,11 @@ def create_app(
         dpop: Annotated[str | None, Header()] = None,
     ) -> dict[str, Any]:
         """The agent ends its own task; the gateway records it and seals the chain (ADR 0007)."""
-        claims, task, _ = authenticate_agent(
+        claims, task, refuse = authenticate_agent(
             session, authorization, dpop, "POST", f"/v1/tasks/{corr_id}/close", active=True
         )
         if claims["corr_id"] != corr_id:
-            raise _error(403, "task-token-invalid", "a task token can close only its own task")
+            raise refuse(403, "task-token-invalid", "a task token can close only its own task")
         with task_span(state.tracer, "mandatary.task.close", corr_id, None, task.parent_corr_id):
             try:
                 return state.signoff.close(session, task, body.summary)

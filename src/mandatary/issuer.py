@@ -199,6 +199,7 @@ def _issue(
         raise _Refusal("mandate-schema-invalid", str(exc)) from exc
     principal = mandate["principal"]
     depth, parent_corr_id = 0, None
+    parent_expires: int | None = None
     if mandate.get("parent_mandate_id") is None:
         kid = mandate["signature"]["kid"]
         signer = session.get(PrincipalKeyRow, kid)
@@ -226,6 +227,9 @@ def _issue(
         )
         assert parent_task is not None
         depth, parent_corr_id = delegation.depth, parent_task.corr_id
+        # A child task ends no later than the task that delegated it (ADR 0013).
+        lapse = parent_task.expires_at
+        parent_expires = int((lapse if lapse.tzinfo else lapse.replace(tzinfo=UTC)).timestamp())
         signer_key = signing_key
     try:
         verify_mandate_signature(mandate, signer_key)
@@ -291,6 +295,7 @@ def _issue(
         "workload-identity-mismatch",
         "caller's workload identity is not the one registered for this agent",
     )
+    attester_id: str | None = None
     if config_attestation is not None or settings.config_attestation == "required":
         _check(config_attestation is not None, "config-attestation-missing", "a configuration attestation is required")
         assert config_attestation is not None
@@ -299,6 +304,7 @@ def _issue(
             _check(attester is not None, "config-attester-unknown", "the attestation is not from a registered attester")
             assert attester is not None
             attested = verify_attestation(config_attestation, import_key(attester.jwk), mandate["agent_id"])
+            attester_id = attester.kid
         except AttestationError as exc:
             raise _Refusal(exc.rule, str(exc)) from exc
         _check(
@@ -328,6 +334,8 @@ def _issue(
     # All checks passed. Evidence first, then state, in one transaction (invariant 3).
     issued_at = int(time.time())
     expires_at = min(issued_at + settings.task_token_ttl_seconds, int(expires.timestamp()))
+    if parent_expires is not None:
+        expires_at = min(expires_at, parent_expires)
     jti = str(uuid.uuid4())
     m_hash = mandate_hash(mandate)
     claims: dict[str, Any] = {
@@ -348,7 +356,10 @@ def _issue(
     }
     schemas.validate("task_token", claims)
     common: dict[str, Any] = {"principal_sub": principal["sub"], "mandate_id": mandate["mandate_id"], "depth": depth}
-    evidence.append(session, corr_id, "mandate_issued", record["agent_id"], **common)
+    # The signed mandate itself is evidence, so an export shows what was authorised (ADR 0013).
+    evidence.append(
+        session, corr_id, "mandate_issued", record["agent_id"], **common, mandate=mandate, mandate_hash=m_hash
+    )
     session.add(
         MandateRow(
             mandate_id=mandate["mandate_id"],
@@ -358,7 +369,15 @@ def _issue(
             accepted_at=now,
         )
     )
-    evidence.append(session, corr_id, "token_issued", record["agent_id"], **common)
+    # The identity assertion the token is issued on (R10; ADR 0013).
+    asserted = {
+        "type": registered["type"],
+        "id": workload.id,
+        "jkt": jkt,
+        "config_digest": agent.config_digest,
+        "attester": attester_id,
+    }
+    evidence.append(session, corr_id, "token_issued", record["agent_id"], **common, identity=asserted)
     session.add(
         TaskRow(
             corr_id=corr_id,
@@ -429,11 +448,13 @@ def mint_tool_token(
     audience: str,
     action: str,
     args_digest: str,
+    jkt: str,
 ) -> tuple[str, dict[str, Any]]:
     """Exchange a verified task token for a tool token (RFC 8693 semantics, invariant 4).
 
     The result is restricted to one tool audience and one action, names the gateway as the
-    acting party and lives for seconds. The task token itself is never forwarded.
+    acting party, is bound to the gateway's tool-sender DPoP key ``jkt`` and lives for seconds.
+    The task token itself is never forwarded.
     """
     now = int(time.time())
     claims: dict[str, Any] = {
@@ -446,6 +467,7 @@ def mint_tool_token(
         "mandate_id": task_claims["mandate_id"],
         "corr_id": task_claims["corr_id"],
         "args_digest": args_digest,
+        "cnf": {"jkt": jkt},
         "iat": now,
         "exp": now + min(settings.tool_token_ttl_seconds, 60),
         "jti": str(uuid.uuid4()),
