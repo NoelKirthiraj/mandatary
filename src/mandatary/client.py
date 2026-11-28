@@ -131,11 +131,17 @@ class AgentClient:
         return response.status_code, dict(_json(response))
 
     def wait(self, approval_id: str, timeout: float = 900.0, interval: float = 1.0) -> tuple[int, dict[str, Any]]:
-        """Poll a suspended call until it is resolved or ``timeout`` seconds pass."""
+        """Poll a suspended call until it is resolved or ``timeout`` seconds pass.
+
+        An approved call is resolved once the tool has answered: the gateway records the approval
+        and the exchange before it contacts the tool (invariant 3), so a poll in between sees
+        ``approved`` with no ``tool_status`` yet, and waiting continues.
+        """
         deadline = time.monotonic() + timeout
         while True:
             status, body = self.approval_status(approval_id)
-            if status != 200 or body.get("status") != "pending" or time.monotonic() >= deadline:
+            running = body.get("status") == "approved" and "tool_status" not in body
+            if status != 200 or (body.get("status") != "pending" and not running) or time.monotonic() >= deadline:
                 return status, body
             time.sleep(interval)
 

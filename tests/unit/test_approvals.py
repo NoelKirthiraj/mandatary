@@ -403,3 +403,25 @@ def test_approved_call_on_a_task_no_longer_active_is_denied_with_the_reason(worl
         "policy_version": "approval-checks@m3",
         "rules_fired": ["task-not-active"],
     }
+
+
+def test_waiting_continues_until_an_approved_call_has_its_result(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The approval is committed before the tool is called (invariant 3), so a poll can see
+    ``approved`` before the result exists. ``wait`` returns only once the tool has answered."""
+    answers = iter(
+        [
+            (200, {"status": "pending"}),
+            (200, {"status": "approved"}),  # approved, the tool not yet answered
+            (200, {"status": "approved", "tool_status": "ok", "result": {"data": "done"}}),
+        ]
+    )
+    agent = AgentClient("http://gateway.test", generate_key(), "credential", "sha256:" + "0" * 64)
+    monkeypatch.setattr(agent, "approval_status", lambda _approval_id: next(answers))
+    status, body = agent.wait("approval-1", timeout=5, interval=0)
+    assert (status, body["result"]) == (200, {"data": "done"})
+
+
+def test_waiting_returns_a_refused_approved_call_at_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    agent = AgentClient("http://gateway.test", generate_key(), "credential", "sha256:" + "0" * 64)
+    monkeypatch.setattr(agent, "approval_status", lambda _approval_id: (200, {"status": "denied"}))
+    assert agent.wait("approval-1", timeout=5, interval=0)[1]["status"] == "denied"

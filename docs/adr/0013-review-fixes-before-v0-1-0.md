@@ -27,4 +27,5 @@ An independent read of the whitepaper against the code, just before v0.1.0 was t
 - Tools must pass the DPoP proof to the verifier. The demo and intake tools do; a tool written against the earlier `verify(token, action, args)` stops accepting calls until it does.
 - `deny_rate_by_rule` in the inventory holds a count of denials per rule, not a rate; its schema now says so. Divide by `decisions.deny` for a rate.
 - A tool token bound to a per-process key is valid only from the gateway process that minted it, which is the one that calls the tool. Nothing else needs the key.
+- An approved call is committed as approved, with its exchange, before the tool is contacted (invariant 3), so a poll in that window sees `approved` without `tool_status`. `AgentClient.wait` keeps polling until the tool has answered; a client of the HTTP API should do the same.
 - The four departures in ADR 0012 are unchanged.
