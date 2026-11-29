@@ -6,7 +6,7 @@ An open reference implementation of agent identity, authorization and evidence f
 
 Mandatary is a gateway that sits between agent runtimes and the tools they call. Every agent is a registered principal with a verifiable identity. Every task runs under a signed, time-bounded mandate. Every tool call is checked by a deterministic policy decision point outside the model. Every decision, approval and action is written to an append-only evidence log that an auditor can replay. The design is mapped to OSFI Guideline E-23, the Government of Canada AI Security Risk Management Framework and the Directive on Automated Decision-Making, with a crosswalk to United States and European Union instruments.
 
-The specification is the working paper in [`docs/whitepaper.md`](docs/whitepaper.md). Read it first.
+The specification is the working paper in [`docs/whitepaper.md`](docs/whitepaper.md). Read it first. The Markdown is version 1.1, the current specification; [`docs/whitepaper.pdf`](docs/whitepaper.pdf) is version 1.0, as submitted to SSRN.
 
 ## Status
 

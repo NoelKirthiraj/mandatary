@@ -6,7 +6,7 @@ Une implémentation de référence ouverte de l'identité, de l'autorisation et 
 
 Mandatary est une passerelle qui se place entre les environnements d'exécution des agents et les outils qu'ils appellent. Chaque agent est une entité de sécurité enregistrée, dotée d'une identité vérifiable. Chaque tâche s'exécute en vertu d'un mandat signé et limité dans le temps. Chaque appel d'outil est contrôlé par un point de décision de politique déterministe, situé à l'extérieur du modèle. Chaque décision, approbation et action est consignée dans un registre de preuves en ajout seulement, qu'un vérificateur peut rejouer. La conception est mise en correspondance avec la ligne directrice E-23 du BSIF, le Cadre de gestion des risques liés à la sécurité de l'IA du gouvernement du Canada et la Directive sur la prise de décisions automatisée, avec une table de concordance vers les instruments des États-Unis et de l'Union européenne.
 
-La spécification est le document de travail [`docs/whitepaper.md`](docs/whitepaper.md). Lisez-le d'abord.
+La spécification est le document de travail [`docs/whitepaper.md`](docs/whitepaper.md). Lisez-le d'abord. Le fichier Markdown est la version 1.1, la spécification en vigueur; [`docs/whitepaper.pdf`](docs/whitepaper.pdf) est la version 1.0, telle que soumise à SSRN.
 
 ## État d'avancement
 
